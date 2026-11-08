@@ -1617,6 +1617,19 @@ constexpr std::size_t default_expansion_add() { return 128; }
 /// > It is called `ef` in the paper.
 constexpr std::size_t default_expansion_search() { return 64; }
 
+
+
+
+//VALORES NUEVOS DE VAMANA
+
+/// @brief Variable de criterio, aumenta la toleracia de la poda en RobustPrune para formar conexiones mas lejanas y utiles
+//Establecemos el valor que se uso en los experimentos del articulo: 1.2
+//Se le denomina "α" en el articulo, pero le pondremos alpha por dificultades de sintaxis
+constexpr double default_alpha() { return 1.2; }
+
+
+
+
 constexpr std::size_t default_allocator_entry_bytes() { return 64; }
 
 /**
@@ -1762,6 +1775,89 @@ struct index_join_config_t {
     /// @brief Brute-forces exhaustive search over all entries in the index.
     bool exact = false;
 };
+
+
+
+
+
+
+
+
+
+//CONFIGURACION DE PARAMETROS DE VAMANA
+
+//Conectividad del grafo: Como Vamana solo tiene 1 capa solo necesita 1 parametro que indique la cantidad de vecinos que puede tener
+struct index_config_vamana_t
+{
+    /// @brief Variable que controla los vecinos de cada nodo en el grafo
+    //Usamos la contectividad por defecto si no se especifica una, la cual es de 16
+    //Se le conoce como "R" en el articulo
+    std::size_t R = default_connectivity();
+
+    inline index_config_vamana_t() = default;
+    inline index_config_vamana_t(std::size_t r) noexcept : R(r) {}
+
+     /// @brief Valida la configuracion de la conectividad, y actualiza el valor si es 0
+     /// @return Retorna el mensaje de error si se encontro uno, sino nada
+     //Reutilizamos validate() para ver si hay errores con la configuracion hecha
+    inline error_t validate() noexcept {
+        
+        if (R == 0)
+            R = default_connectivity();
+
+        if (R < 2)
+            return "Connectivity must be at least 2, otherwise the index degenerates into ropes";
+
+        checked_size_result_t neighbors_bytes =
+            checked_mul_add(R, sizeof(std::uint64_t), sizeof(std::uint32_t));
+
+        if (!neighbors_bytes)
+            return "Connectivity is too large";
+        return {};
+    }
+
+    //Reutilizamos is_valid() para verificar que el valor de R sea aceptable para el grafo
+    inline bool is_valid() const noexcept { return R >= 2; }
+};
+
+
+//Actualizar el grafo: Aqui vemos cuantos nodos expandiremos en Vamana al momento de construirlo o insertar nuevos elementos.
+struct index_update_config_vamana_t {
+    /// @brief Variable que controla la amplitud de exploracion durante la construccion del grafo o al insertar nodos
+    //Usamos la expansion por defecto si no se especifica una, la cual es de 128
+    //Se le denomina "L" en el articulo
+    std::size_t L_updt = default_expansion_add();
+
+    /// @brief Variable de criterio, aumenta la toleracia de la poda en RobustPrune para formar conexiones mas lejanas y utiles
+    //Usamos el valor por defecto si no se especifica uno, el cual es 1.2
+    //Se le denomina "α" en el articulo, pero le pondremos alpha por dificultades de sintaxis
+    double alpha = default_alpha();
+
+    /// @brief Identificador del thread que ejecuta esta funcion por si hay multi-threading
+    std::size_t thread = 0;
+};
+
+//Buscar consulta: Esta estructura establece los parametros para ver la cantidad de nodos que pueden expandirse en la busqueda.
+struct index_search_config_vamana_t {
+    /// @brief Variable que controla la amplitud de exploracion durante la busqueda de una consulta en el grafo
+    //Usamos la expansion por defecto si no se especifica una, la cual es de 64
+    //Se le denomina "L" en el articulo
+    std::size_t L_srch = default_expansion_search();
+
+    /// @brief Identificador del thread que ejecuta esta funcion por si hay multi-threading
+    std::size_t thread = 0;
+
+    /// @brief Bool para distinguir entre una busqueda extacta (true) o esta del Vamana (false) que es aproximada
+    bool exact = false;
+};
+
+
+
+
+
+
+
+
 
 /// @brief  C++17 and newer version deprecate the `std::result_of`
 template <typename metric_at, typename... args_at>
