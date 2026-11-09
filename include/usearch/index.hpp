@@ -1822,8 +1822,9 @@ struct index_config_vamana_t
 
 
 //Actualizar el grafo: Aqui vemos cuantos nodos expandiremos en Vamana al momento de construirlo o insertar nuevos elementos.
-struct index_update_config_vamana_t {
-    /// @brief Variable que controla la amplitud de exploracion durante la construccion del grafo o al insertar nodos
+struct index_update_config_vamana_t
+{
+    /// @brief Variable que controla la cantidad de nodos explorados durante la construccion o actualizacion del grafo o al insertar nodos
     //Usamos la expansion por defecto si no se especifica una, la cual es de 128
     //Se le denomina "L" en el articulo
     std::size_t L_updt = default_expansion_add();
@@ -1838,8 +1839,9 @@ struct index_update_config_vamana_t {
 };
 
 //Buscar consulta: Esta estructura establece los parametros para ver la cantidad de nodos que pueden expandirse en la busqueda.
-struct index_search_config_vamana_t {
-    /// @brief Variable que controla la amplitud de exploracion durante la busqueda de una consulta en el grafo
+struct index_search_config_vamana_t
+{
+    /// @brief Variable que controla la cantidad de nodos explorados durante la busqueda de una consulta en el grafo
     //Usamos la expansion por defecto si no se especifica una, la cual es de 64
     //Se le denomina "L" en el articulo
     std::size_t L_srch = default_expansion_search();
@@ -2484,6 +2486,15 @@ class index_gt {
      *  @brief  How many bytes of memory are needed to form the "head" of the node.
      */
     static constexpr std::size_t node_head_bytes_() { return sizeof(vector_key_t) + sizeof(level_t); }
+    
+
+
+
+    /// @brief ADAPTACION DE HEADER PARA VAMANA RETORNA EL ESPACIO QUE VA A RESERVAR
+    static constexpr std::size_t node_head_vamana_bytes_() { return sizeof(vector_key_t); }
+
+
+
 
     using nodes_mutexes_t = striped_locks_gt<dynamic_allocator_t>;
 
@@ -2536,6 +2547,59 @@ class index_gt {
         void key(vector_key_t v) noexcept { return misaligned_store<vector_key_t>(tape_, v); }
         void level(level_t v) noexcept { return misaligned_store<level_t>(tape_ + sizeof(vector_key_t), v); }
     };
+
+
+
+
+
+
+
+
+
+    //ADAPTACION DE NODO A VAMANA
+    /// @brief ESTRUCTURA PARA ACCEDER A LOS NODOS MEDIANTE UN PUNTERO A UN BLOQUE COMPACTO DE BYTES
+    class node_vamana_t
+    {
+        /// @brief PUNTERO AL INICIO DE MEMORIA DE ESTE BLOQUE
+        byte_t* tape_{};
+
+      public:
+        //CONSTRUCTOR QUE PASA LA DIRECCION DE MEMORIA DEL NODO A LA CUAL APUNTAR 
+        explicit node_vamana_t(byte_t* tape) noexcept : tape_(tape) {}
+
+        //DEVUELVE EL INICIO DEL BLOQUE DE MEMORIA
+        byte_t* tape() const noexcept { return tape_; }
+
+        //DEVUELVE LA DIRECCION DE MEMORIA DONDE COMIENZA EL CONTADOR Y LOS NODOS VECINOS
+        byte_t* neighbors_tape() const noexcept { return tape_ + node_head_vamana_bytes_(); }
+
+        //COMPRUEBA SI EL PUNTERO APUNTA A UNA DIRECCION VALIDA
+        explicit operator bool() const noexcept { return tape_; }
+
+        //CONSTRUCTORES
+        node_vamana_t() = default;
+        node_vamana_t(node_vamana_t const&) = default;
+        node_vamana_t& operator=(node_vamana_t const&) = default;
+
+        //FUNCIONES PARA ACCEDER A LA CLAVE DEL NODO SOLO DE LECTURA
+        misaligned_ref_gt<vector_key_t const> ckey() const noexcept { return {tape_}; }
+        misaligned_ref_gt<vector_key_t const> ckey() noexcept { return {tape_}; }
+
+        //FUNCIONES PARA ACCEDER A LA CLAVE DEL NODO TAMBIEN DE ESCRITURA
+        misaligned_ref_gt<vector_key_t const> key() const noexcept { return {tape_}; }
+        misaligned_ref_gt<vector_key_t> key() noexcept { return {tape_}; }
+
+        /// @brief FUNCION PARA ASIGNARLE UNA CLAVE AL NODO
+        void key(vector_key_t v) noexcept { return misaligned_store<vector_key_t>(tape_, v); }
+    };
+
+
+
+
+
+
+
+
 
     static_assert(std::is_trivially_copy_constructible<node_t>::value, "Nodes must be light!");
     static_assert(std::is_trivially_destructible<node_t>::value, "Nodes must be light!");
@@ -4348,6 +4412,26 @@ class index_gt {
     inline std::size_t node_neighbors_bytes_(level_t level) const noexcept {
         return pre_.neighbors_base_bytes + pre_.neighbors_bytes * level;
     }
+
+
+
+
+    /// @brief ADAPTACION DEL ESPACIO TOTAL DE CADA NODO CON VAMANA
+    inline std::size_t node_vamana_bytes_(std::size_t R) const noexcept
+    {
+        //RETONA EL ESPACIO DE LA CABECERA (vector_key_t) + EL ESPACIO RESERVADO PARA LOS NODOS VECINOS
+        return node_head_vamana_bytes_() + node_neighbors_vamana_bytes_(R);
+    }
+
+    /// @brief ADAPTACION DEL ESPACIO DE VECINOS EN BYTES CON VAMANA
+    inline std::size_t node_neighbors_vamana_bytes_(std::size_t R) const noexcept
+    {
+        //RETONA EL ESPACIO DEL CONTADOR + LA CANTIDAD MAXIMA POSIBLE * EL ESPACIO DE CADA IDENTIFICADOR DE NODO
+        return sizeof(neighbors_count_t) + R * sizeof(compressed_slot_t);
+    }
+
+
+
 
     span_bytes_t node_malloc_(level_t level) noexcept {
         std::size_t node_bytes = node_bytes_(level);
