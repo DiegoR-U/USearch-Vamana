@@ -2580,7 +2580,7 @@ class index_gt {
         //Comprueba si el puntero apunta a una direccion valida
         explicit operator bool() const noexcept { return tape_; }
 
-        //Constructores default para duplicar los datos y evitar que ambos objetos usen la misma memoria
+        //Constructores default para copiar el puntero a tape_ del otro grafo
         node_vamana_t() = default;
         node_vamana_t(node_vamana_t const&) = default;
         node_vamana_t& operator=(node_vamana_t const&) = default;
@@ -2882,6 +2882,27 @@ class index_gt {
         return thread < contexts_.size() ? contexts_.data() + thread : nullptr;
     }
 
+
+
+
+
+    /// @brief REUTILIZAMOS LA FUNCION QUE NOS DEVUELVE EL CONTEXTO DE UN THREAD
+    context_vamana_t* context_or_null_vamana(std::size_t thread) noexcept
+    {
+        //Solo cambiamos el contexts_ por contexts_vamana
+        return thread < contexts_vamana.size() ? contexts_vamana.data() + thread : nullptr;
+    }
+
+    /// @brief REUTILIZAMOS LA FUNCION QUE DEVUELVE CONTEXTO DE UN THREADy PERO ESTA VEZ SOLO LECTURA
+    context_vamana_t const* context_or_null_vamana(std::size_t thread) const noexcept 
+    {
+        //Solo cambiamos el contexts_ por contexts_vamana
+        return thread < contexts_vamana.size() ? contexts_vamana.data() + thread : nullptr;
+    }
+
+
+
+
   public:
     std::size_t connectivity() const noexcept { return config_.connectivity; }
     std::size_t capacity() const noexcept { return nodes_capacity_; }
@@ -2918,12 +2939,47 @@ class index_gt {
         pre_ = precompute_(config);
     }
 
+
+
+
+
+
+
+    //Atributo temporal para distinguir en el destructor cuando un grafo es Vamana (true) y cuando es HNSW (false)
+    bool es_vamana = false;
+    /// @brief ADAPTAMOS EL CONSTRUCTOR PARA QUE USE LA CONFIGURACION DE VAMANA
+    explicit index_gt(index_config_vamana_t config, dynamic_allocator_t dynamic_allocator = {},
+        tape_allocator_t tape_allocator = {}) noexcept(false)
+        : index_gt(dynamic_allocator, tape_allocator)
+    {
+        //Como no usamos ya precalculated quitamos al linea de inicializacion de pre_, y cambiamos config por
+        //config_vamana
+        config.validate();
+        config_vamana = config;
+        es_vamana = true;
+    }
+
+
+
+
+
+
+
+
+
     /**
      *  @brief  Clones the structure with the same hyper-parameters, but without contents.
      */
     index_gt fork() noexcept { return index_gt{config_, dynamic_allocator_, tape_allocator_}; }
 
-    ~index_gt() noexcept { reset(); }
+
+
+
+    //Modificacion temporal para que si el grafo es de vamana ejecute reset_vamana() y si no pues reset()
+    ~index_gt() noexcept { if (es_vamana) reset_vamana(); else reset(); }
+
+
+
 
     index_gt(index_gt&& other) noexcept { swap(other); }
 
@@ -3152,6 +3208,36 @@ class index_gt {
         entry_slot_ = 0u;
     }
 
+
+
+
+
+
+
+
+
+    /// @brief ADAPTAMOS LA FUNCION PARA LIMPIAR LOS INDICES DE MEMORIA DESASIGNANDOLOS
+    void clear_vamana() noexcept
+    {
+        //Solo cambiamos el node_free por la funcion adaptada a Vamana node_vamana_free y borramos max_level
+        if (!has_reset<tape_allocator_t>()) {
+            std::size_t n = nodes_count_;
+            for (std::size_t i = 0; i != n; ++i)
+                node_vamana_free_(i);
+        } else
+            tape_allocator_.deallocate(nullptr, 0);
+        nodes_count_ = 0;
+        entry_slot_ = 0u;
+    }
+
+
+
+
+
+
+
+
+
     /**
      *  @brief Erases all members from index, closing files, and returning RAM to OS.
      *
@@ -3171,9 +3257,39 @@ class index_gt {
         tape_allocator_ = {};
     }
 
-    /**
-     *  @brief  Swaps the underlying memory buffers and thread contexts.
-     */
+
+
+
+
+
+
+
+
+    /// @brief ADAPTAMOS LA FUNCION QUE LIBERA LOS NODOS DE LA MEMORIA (LLAMANDO A CLEAR), Y REINICIA LAS
+    //ESTRUCTURAS EMPLEADAS
+    void reset_vamana() noexcept {
+        clear_vamana();
+
+        //Solo cambiamos nodes_ por nodes_vamana y contexts_ por contexts_vamana y clear() por clear_vamana()
+        nodes_vamana = {};
+        contexts_vamana = {};
+        nodes_mutexes_ = {};
+        limits_ = index_limits_t{0, 0};
+        nodes_capacity_ = 0;
+        viewed_file_ = memory_mapped_file_t{};
+        tape_allocator_ = {};
+    }
+
+
+
+
+
+
+
+
+
+    /// @brief ADAPTAMOS LA FUNCION PARA HACER UN CAMBIO DE INDICES COPIANDO SU CONFIGURACION, LIMITES
+    // NODOS Y EL CONTEXTO CON SUS ESTRUCTURAS
     void swap(index_gt& other) noexcept {
         std::swap(config_, other.config_);
         std::swap(limits_, other.limits_);
@@ -3187,7 +3303,14 @@ class index_gt {
         std::swap(nodes_mutexes_, other.nodes_mutexes_);
         std::swap(contexts_, other.contexts_);
 
-        // Non-atomic parts.
+        //Agregamos las nuevas variables adaptadas a Vamana sin eliminar las anteriores por problemas que pueden
+        //surgir con la compatibilidad
+        std::swap(config_vamana, other.config_vamana);
+        std::swap(nodes_vamana, other.nodes_vamana);
+        std::swap(contexts_vamana, other.contexts_vamana);
+        std::swap(es_vamana, other.es_vamana);
+
+        //Variables no atomicas que no se pueden cambiar con el swap, entonces lo hacemos mediante copias
         std::size_t capacity_copy = nodes_capacity_;
         std::size_t count_copy = nodes_count_;
         nodes_capacity_ = other.nodes_capacity_.load();
@@ -3195,6 +3318,14 @@ class index_gt {
         other.nodes_capacity_ = capacity_copy;
         other.nodes_count_ = count_copy;
     }
+
+
+
+
+
+
+
+
 
     /**
      *  @brief  Increases the `capacity()` of the index to allow adding more vectors.
@@ -4650,16 +4781,17 @@ class index_gt {
     }
 
     /// @brief RESERVA DE MEMORIA DEL NODO ADAPTADO A VAMANA
-    node_t node_vamana_make_(vector_key_t key, std::size_t R) noexcept
+    node_vamana_t node_vamana_make_(vector_key_t key, std::size_t R) noexcept
     {
         //De igual forma, a diferencia de HNSW solo cambiamos niveles por R, pasamos node_vamana_malloc_ y
         //eliminamos la parte de escribir el level en la memoria reservada
+        //y cambiamos node_t por node_vamana_t
         span_bytes_t node_bytes = node_vamana_malloc_(R);
         if (!node_bytes)
             return {};
 
         std::memset(node_bytes.data(), 0, node_bytes.size());
-        node_t node{(byte_t*)node_bytes.data()};
+        node_vamana_t node{(byte_t*)node_bytes.data()};
         node.key(key);
         return node;
     }
@@ -4683,6 +4815,34 @@ class index_gt {
         tape_allocator_.deallocate(node.tape(), node_bytes_(node).size());
         node = node_t{};
     }
+
+
+
+
+
+
+
+    
+    
+    /// @brief FUNCION PARA LIBERAR NODOS DE LA MEMORIA ADAPTADA A VAMANA
+    void node_vamana_free_(std::size_t idx) noexcept {
+        if (viewed_file_)
+            return;
+
+        //Cambiamos node_t por node_vamana_t y nodes_ por nodes_vamana, node_bytes_ por node_vamana_bytes y el config
+        //o sea pasamos de la representacion de un nodo en HNSW a la representacion en Vamana y el lugar donde se guardan
+        node_vamana_t& node = nodes_vamana[idx];
+        tape_allocator_.deallocate(node.tape(), node_vamana_bytes_(config_vamana.R));
+        node = node_vamana_t{};
+    }
+
+
+
+
+
+
+
+
 
     inline node_t node_at_(std::size_t idx) const noexcept { return nodes_[idx]; }
 
