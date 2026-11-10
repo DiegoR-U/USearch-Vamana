@@ -1784,9 +1784,10 @@ struct index_join_config_t {
 
 
 
-//CONFIGURACION DE PARAMETROS DE VAMANA
+/// @brief CONFIGURACION DE PARAMETROS DE VAMANA
 
-//Conectividad del grafo: Como Vamana solo tiene 1 capa solo necesita 1 parametro que indique la cantidad de vecinos que puede tener
+/// @brief Conectividad del grafo: Como Vamana solo tiene 1 capa solo necesita 1 parametro que 
+// indique la cantidad de vecinos que puede tener
 struct index_config_vamana_t
 {
     /// @brief Variable que controla los vecinos de cada nodo en el grafo
@@ -1821,7 +1822,8 @@ struct index_config_vamana_t
 };
 
 
-//Actualizar el grafo: Aqui vemos cuantos nodos expandiremos en Vamana al momento de construirlo o insertar nuevos elementos.
+/// @brief Actualizar el grafo: Aqui vemos cuantos nodos expandiremos en Vamana 
+// al momento de construirlo o insertar nuevos elementos.
 struct index_update_config_vamana_t
 {
     /// @brief Variable que controla la cantidad de nodos explorados durante la construccion o actualizacion del grafo o al insertar nodos
@@ -1838,12 +1840,13 @@ struct index_update_config_vamana_t
     std::size_t thread = 0;
 };
 
-//Buscar consulta: Esta estructura establece los parametros para ver la cantidad de nodos que pueden expandirse en la busqueda.
+/// @brief Buscar consulta: Esta estructura establece los parametros para ver la cantidad 
+// de nodos que pueden expandirse en la busqueda.
 struct index_search_config_vamana_t
 {
     /// @brief Variable que controla la cantidad de nodos explorados durante la busqueda de una consulta en el grafo
     //Usamos la expansion por defecto si no se especifica una, la cual es de 64
-    //Se le denomina "L" en el articulo
+    //Tambien se le denomina "L" en el articulo, solo que se pasa con otro valor
     std::size_t L_srch = default_expansion_search();
 
     /// @brief Identificador del thread que ejecuta esta funcion por si hay multi-threading
@@ -2491,6 +2494,7 @@ class index_gt {
 
 
     /// @brief ADAPTACION DE HEADER PARA VAMANA RETORNA EL ESPACIO QUE VA A RESERVAR
+    //Respecto a HNSW aqui eliminamos el sizeof(level_t) pues Vamana es de 1 sola capa
     static constexpr std::size_t node_head_vamana_bytes_() { return sizeof(vector_key_t); }
 
 
@@ -2557,40 +2561,43 @@ class index_gt {
 
 
     //ADAPTACION DE NODO A VAMANA
-    /// @brief ESTRUCTURA PARA ACCEDER A LOS NODOS MEDIANTE UN PUNTERO A UN BLOQUE COMPACTO DE BYTES
+    /// @brief Estructura para acceder a los nodos mediante un puntero a un bloque compacto de bytes
     class node_vamana_t
     {
-        /// @brief PUNTERO AL INICIO DE MEMORIA DE ESTE BLOQUE
+        /// @brief Puntero al inicio de memoria de este bloque
         byte_t* tape_{};
 
       public:
-        //CONSTRUCTOR QUE PASA LA DIRECCION DE MEMORIA DEL NODO A LA CUAL APUNTAR 
+        //Constructor que pasa la direccion de memoria del nodo a la cual apuntar
         explicit node_vamana_t(byte_t* tape) noexcept : tape_(tape) {}
 
-        //DEVUELVE EL INICIO DEL BLOQUE DE MEMORIA
+        //Devuelve el inicio del bloque de memoria
         byte_t* tape() const noexcept { return tape_; }
 
-        //DEVUELVE LA DIRECCION DE MEMORIA DONDE COMIENZA EL CONTADOR Y LOS NODOS VECINOS
+        //Devuelve la direccion de memoria donde comienza el contador y los nodos vecinos
         byte_t* neighbors_tape() const noexcept { return tape_ + node_head_vamana_bytes_(); }
 
-        //COMPRUEBA SI EL PUNTERO APUNTA A UNA DIRECCION VALIDA
+        //Comprueba si el puntero apunta a una direccion valida
         explicit operator bool() const noexcept { return tape_; }
 
-        //CONSTRUCTORES
+        //Constructores default para duplicar los datos y evitar que ambos objetos usen la misma memoria
         node_vamana_t() = default;
         node_vamana_t(node_vamana_t const&) = default;
         node_vamana_t& operator=(node_vamana_t const&) = default;
 
-        //FUNCIONES PARA ACCEDER A LA CLAVE DEL NODO SOLO DE LECTURA
+        //Funciones para acceder a la clave del nodo solo de lectura
         misaligned_ref_gt<vector_key_t const> ckey() const noexcept { return {tape_}; }
         misaligned_ref_gt<vector_key_t const> ckey() noexcept { return {tape_}; }
 
-        //FUNCIONES PARA ACCEDER A LA CLAVE DEL NODO TAMBIEN DE ESCRITURA
+        //Funciones para acceder a la clave del nodo tambien de escritura
         misaligned_ref_gt<vector_key_t const> key() const noexcept { return {tape_}; }
         misaligned_ref_gt<vector_key_t> key() noexcept { return {tape_}; }
 
-        /// @brief FUNCION PARA ASIGNARLE UNA CLAVE AL NODO
+        /// @brief Funcion para asignarle una clave al nodo
         void key(vector_key_t v) noexcept { return misaligned_store<vector_key_t>(tape_, v); }
+
+        //Cabe destacar que se elimino la funcion para acceder a la memoria del dato del nivel y la funcion
+        //para crear niveles
     };
 
 
@@ -2714,14 +2721,97 @@ class index_gt {
         }
     };
 
-    /// @brief  Number of "slots" available for `node_t` objects. Equals to @b `limits_.members`.
+
+
+
+
+
+
+
+    /// @brief ADAPTAMOS LA ESTRUCTURA DE CONTEXT_T A VAMANA, GUARDA ESTRUCTURAS PARA ALMACENAR LOS CANDIDATOS
+    //SELECCIONADOS Y POR EXPLORAR ADEMAS DE PODER SER USADA POR LOS THREADS
+    struct usearch_align_m context_vamana_t
+    {
+        top_candidates_t top_candidates{};
+        top_candidates_t top_for_refine{};
+        next_candidates_t next_candidates{};
+        visits_hash_set_t visits{};
+        std::size_t iteration_cycles{};
+        std::size_t computed_distances{};
+        std::size_t computed_distances_in_refines{};
+        std::size_t computed_distances_in_reverse_refines{};
+
+        /// @brief FUNCION PARA CALCULAR LA DISTANCIA
+        template <typename value_at, typename metric_at, typename entry_at> //
+        inline distance_t measure(value_at const& first, entry_at const& second, metric_at&& metric) noexcept {
+            static_assert( //
+                std::is_same<entry_at, member_cref_t>::value || std::is_same<entry_at, member_citerator_t>::value,
+                "Unexpected type");
+
+            computed_distances++;
+            return metric(first, second);
+        }
+
+        /// @brief FUNCION PARA CALCULAR LA DISTANCIA
+        template <typename metric_at, typename entry_at> //
+        inline distance_t measure(entry_at const& first, entry_at const& second, metric_at&& metric) noexcept {
+            static_assert( //
+                std::is_same<entry_at, member_cref_t>::value || std::is_same<entry_at, member_citerator_t>::value,
+                "Unexpected type");
+
+            computed_distances++;
+            return metric(first, second);
+        }
+
+        /// @brief FUNCION PARA CALCULAR LA DISTANCIA DE MUCHOS NODOS SIMULTANEAMENTE
+        template <typename value_at, typename metric_at, typename entries_at, typename candidate_allowed_at,
+                  typename transform_at,
+                  typename callback_at> //
+        inline void measure_batch(value_at const& first, entries_at const& second_entries, metric_at&& metric,
+                                  candidate_allowed_at&& candidate_allowed, transform_at&& transform,
+                                  callback_at&& callback) noexcept {
+
+            using entry_t = typename std::remove_reference<decltype(second_entries[0])>::type;
+            metric.batch(first, second_entries, candidate_allowed, transform,
+                         [&](entry_t const& entry, distance_t distance) {
+                             callback(entry, distance);
+                             computed_distances++;
+                         });
+        }
+    };
+
+
+
+
+
+
+
+
+
+    /// @brief  Componente que indica la cantidad de nodos que podemos insertar al grafo
     mutable std::atomic<std::size_t> nodes_capacity_{};
 
-    /// @brief  Number of "slots" already storing non-null nodes.
+    /// @brief  Numero de nodos que ya estan insertados en el grafo
     mutable std::atomic<std::size_t> nodes_count_{};
 
+
+
+
+
     index_config_t config_{};
+
+
+
+
+    /// @brief Instanciamos la configuracion del grafo de vamana que utilizaremos (su conectividad R)
+    index_config_vamana_t config_vamana{};
+
+    /// @brief Cantidad de threads para la busqueda e insercion de nodos, ademas de guardar la cantidad de miembors
+    //que se pueden insertar
     index_limits_t limits_{};
+
+
+
 
     mutable dynamic_allocator_t dynamic_allocator_{};
     tape_allocator_t tape_allocator_{};
@@ -2744,13 +2834,45 @@ class index_gt {
     /// @brief  C-style array of `node_t` smart-pointers. Use `compressed_slot_t` for indexing.
     buffer_gt<node_t, nodes_allocator_t> nodes_{};
 
+
+
+
+    /// @brief ADAPTAR LA VARIABLE PARA ASIGNAR ARRAYS DE NODOS EN MEMORIA
+    //Cambiamos el tipo de dato que va a reservar de node_t a node_vamana_t
+    using nodes_vamana_allocator_t = typename dynamic_allocator_traits_t::template rebind_alloc<node_vamana_t>;
+
+    /// @brief ADAPTAR EL BUFFER DE NODES_ PARA QUE ALMACENE NODOS DE VAMANA
+    //Cambiamos el parametro de plantilla node_t a node_vamana_t y usamos el "reservador" declarado justo antes
+    buffer_gt<node_vamana_t, nodes_vamana_allocator_t> nodes_vamana{};
+
+
+
+
     /// @brief  Mutex, that limits concurrent access to `nodes_`.
     mutable nodes_mutexes_t nodes_mutexes_{};
 
     using contexts_allocator_t = typename dynamic_allocator_traits_t::template rebind_alloc<context_t>;
 
+
+
+
+    /// @brief VARIABLE USADA PARA RESERVAR LA ESTRUCTURA DE CONTEXTO DE VAMANA
+    using contexts_allocator_vamana_t = typename dynamic_allocator_traits_t::template rebind_alloc<context_vamana_t>;
+
+
+
+
     /// @brief  Array of thread-specific buffers for temporary data.
     mutable buffer_gt<context_t, contexts_allocator_t> contexts_{};
+
+
+
+
+    /// @brief  VARIABLE PARA ALMACENAR EN EL BUFFER EL CONTEXTO DEL GRAFO DE VAMANA (TOP CANDIDATES, NEXT CANDIDATES, ETC)
+    mutable buffer_gt<context_vamana_t, contexts_allocator_vamana_t> contexts_vamana{};
+
+
+
 
     context_t* context_or_null_(std::size_t thread) noexcept {
         return thread < contexts_.size() ? contexts_.data() + thread : nullptr;
@@ -3127,6 +3249,67 @@ class index_gt {
         nodes_mutexes_ = std::move(new_mutexes);
         return true;
     }
+
+
+
+
+
+
+
+
+
+    /// @brief FUNCION PARA INCREMENTAR EL ESPACIO RESERVADO EN CASO SE INTERTEN MAS NODOS ADAPTADOS A VAMANA
+    //index_limits_t no utiliza ningun concepto de HNSW por ende se puede reutilizar perfectamente
+    bool try_vamana_reserve(index_limits_t limits) usearch_noexcept_m
+    {
+        //Elegir el valor mas alto entre los limites anteriores y los de ahora para ver si se puede reservar memoria
+        limits.threads_add = (std::max)(limits.threads_add, limits_.threads_add);
+        limits.threads_search = (std::max)(limits.threads_search, limits_.threads_search);
+
+        //Verificamos si ya tenemos capacidad suficiente para hacer la reserva
+        if (limits.threads_add <= limits_.threads_add          //
+            && limits.threads_search <= limits_.threads_search //
+            && limits.members <= limits_.members)
+            return true;
+
+        //Si no queremos agregar mas nodos pero si usar los nuevos valores de la cantidad de threads disponibles
+        if (!limits.members && !size()) {
+            limits_ = limits;
+            return true;
+        }
+
+        //Ver la memoria que vamos a reservar y cuantos threads podriamos usar
+        std::size_t connectivity = config_vamana.R;
+        nodes_mutexes_t new_mutexes(limits.threads(), connectivity);
+        buffer_gt<node_vamana_t, nodes_vamana_allocator_t> new_nodes(limits.members);
+        buffer_gt<context_vamana_t, contexts_allocator_vamana_t> new_contexts(limits.threads());
+        if (!new_nodes || !new_contexts || !new_mutexes)
+            return false;
+
+        //Movemos las referencias a los nodos a la nueva memoria reservada
+        if (nodes_vamana)
+            std::memcpy(new_nodes.data(), nodes_vamana.data(), sizeof(node_vamana_t) * size());
+        for (std::size_t i = 0; i != new_contexts.size(); ++i) {
+            if (!new_contexts[i].top_for_refine.reserve(connectivity + 1))
+                return false;
+        }
+
+        //Actualizamos los limites, la cantidad de nodos que puede tener el grafo, el contexto y los threads
+        limits_ = limits;
+        nodes_capacity_ = limits.members;
+        nodes_vamana = std::move(new_nodes);
+        contexts_vamana = std::move(new_contexts);
+        nodes_mutexes_ = std::move(new_mutexes);
+        return true;
+    }
+
+
+
+
+
+
+
+
 
     /**
      *  @brief Increases the `capacity()` of the index to allow adding more vectors.
@@ -4419,14 +4602,16 @@ class index_gt {
     /// @brief ADAPTACION DEL ESPACIO TOTAL DE CADA NODO CON VAMANA
     inline std::size_t node_vamana_bytes_(std::size_t R) const noexcept
     {
-        //RETONA EL ESPACIO DE LA CABECERA (vector_key_t) + EL ESPACIO RESERVADO PARA LOS NODOS VECINOS
+        //Retorna el espacio de la cabecera (vector_key_t) + el espacio reservado para los nodos vecinos
+        //Ahora para reservar vecinos pasamos R y ya no el nivel
         return node_head_vamana_bytes_() + node_neighbors_vamana_bytes_(R);
     }
 
     /// @brief ADAPTACION DEL ESPACIO DE VECINOS EN BYTES CON VAMANA
     inline std::size_t node_neighbors_vamana_bytes_(std::size_t R) const noexcept
     {
-        //RETONA EL ESPACIO DEL CONTADOR + LA CANTIDAD MAXIMA POSIBLE * EL ESPACIO DE CADA IDENTIFICADOR DE NODO
+        //Retorna el espacio del contador + la cantidad maxima posible * el espacio de cada identificar de nodo
+        //No usamos precomputed pues ya no necesitamos conocer el nivel del nodo ni separamos la conectividad por nivel
         return sizeof(neighbors_count_t) + R * sizeof(compressed_slot_t);
     }
 
@@ -4451,6 +4636,37 @@ class index_gt {
         return node;
     }
 
+
+
+
+    /// @brief RESERVA DE MEMORIA DEL NODO ADAPTADO A VAMANA
+    span_bytes_t node_vamana_malloc_(std::size_t R) noexcept
+    {
+        //Como esta funcion solo reservaba memoria no hay muchos cambios, en vez de pasar node_bytes
+        //para saber cuantos bytes reservar pasamos node_vamana_bytes_, y en vez de level pasamos R
+        std::size_t node_bytes = node_vamana_bytes_(R);
+        byte_t* data = (byte_t*)tape_allocator_.allocate(node_bytes);
+        return data ? span_bytes_t{data, node_bytes} : span_bytes_t{};
+    }
+
+    /// @brief RESERVA DE MEMORIA DEL NODO ADAPTADO A VAMANA
+    node_t node_vamana_make_(vector_key_t key, std::size_t R) noexcept
+    {
+        //De igual forma, a diferencia de HNSW solo cambiamos niveles por R, pasamos node_vamana_malloc_ y
+        //eliminamos la parte de escribir el level en la memoria reservada
+        span_bytes_t node_bytes = node_vamana_malloc_(R);
+        if (!node_bytes)
+            return {};
+
+        std::memset(node_bytes.data(), 0, node_bytes.size());
+        node_t node{(byte_t*)node_bytes.data()};
+        node.key(key);
+        return node;
+    }
+
+
+
+
     node_t node_make_copy_(span_bytes_t old_bytes) noexcept {
         byte_t* data = (byte_t*)tape_allocator_.allocate(old_bytes.size());
         if (!data)
@@ -4469,6 +4685,17 @@ class index_gt {
     }
 
     inline node_t node_at_(std::size_t idx) const noexcept { return nodes_[idx]; }
+
+
+
+
+    /// @brief ADAPTAMOS PARA VAMANA LA FUNCION QUE SIRVE PARA UBICAR UN OBJETO NODO CON SU INDICE
+    //Cambiamos el tipo de retorno de node_t a node_vamana_t
+    inline node_vamana_t node_at_vamana(std::size_t idx) const noexcept { return nodes_vamana[idx]; }
+
+
+
+
     inline neighbors_ref_t neighbors_base_(node_t node) const noexcept { return {node.neighbors_tape()}; }
 
     inline neighbors_ref_t neighbors_non_base_(node_t node, level_t level) const noexcept {
