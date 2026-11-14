@@ -101,6 +101,27 @@
 #include <thread>    // `std::thread`
 #include <utility>   // `std::pair`
 
+
+
+
+
+
+
+
+
+//Agregamos ambas bibliotecas para usar una estructura temporal que almacene los nodos expandidos
+// y para las pruebas std::cout
+#include <vector> // `std::vector`
+#include <iostream> // `std::vector`
+ 
+
+
+
+
+
+
+
+
 // Helper macros for concatenation and stringification
 #define usearch_concat_helper_m(a, b) a##b
 #define usearch_concat_m(a, b) usearch_concat_helper_m(a, b)
@@ -1693,11 +1714,22 @@ struct index_config_t {
 struct unreserved_t {};
 constexpr unreserved_t unreserved{};
 
+
+
+
+
+
+
+
+
 /**
  *  @brief  Growth settings for the index container.
  *          Includes the upper bound for `::members` capacity,
  *          and the number of read/write threads expected to work with the index.
  */
+ /// @brief REUTILIZAMOS INDEX_LIMITS_T PUES NO PRESENTA ELEMENTOS DE HNSW, SU FUNCION ES ALMACENAR LOS THREADS
+ //DISPONIBLES PARA INSERTAR O BUSCAR ADEMAS DE LA MAXIMA CANTIDAD DE NODOS QUE PUEDE TENER EL INDICE (AUNQUE
+ //PUEDE AMPLIARSE)
 struct index_limits_t {
     /// @brief Maximum number of entries in the index.
     std::size_t members;
@@ -1706,17 +1738,26 @@ struct index_limits_t {
     /// @brief Max number of threads simultaneously searching entries.
     std::size_t threads_search;
 
+    //Constructores, puede ser con parametros dados o buscando el numero de threads que tiene el computador
     inline index_limits_t(std::size_t n, std::size_t t) noexcept : members(n), threads_add(t), threads_search(t) {}
     inline index_limits_t(std::size_t n = 0) noexcept
         : index_limits_t(n, (std::max<std::size_t>)(1, std::thread::hardware_concurrency())) {}
     inline index_limits_t(unreserved_t) noexcept : members(0), threads_add(0), threads_search(0) {}
+    
     /// @brief Returns the upper limit for the number of threads.
+    //O sea, retorna el maximo numero de threads 
     inline std::size_t threads() const noexcept { return (std::max)(threads_add, threads_search); }
+    
     /// @brief Returns the concurrency-level of the index - the minimum of thread counts.
+    //O sea, retorna el minimo numero de threads
     inline std::size_t concurrency() const noexcept { return (std::min)(threads_add, threads_search); }
+
     /// @brief Returns a copy with zero thread counts replaced by the library default.
     ///        Use when carrying limits forward across operations that may have left
     ///        @c threads_add / @c threads_search unset (e.g. @c unreserved construction).
+    //En resumen crea una estructura de limites que copia al objeto en si y luego crea otra default
+    //que corresponderia al segundo constructor, luego la variable que copia al objeto obtiene
+    //los valores de la de default si tiene 0's
     inline index_limits_t with_thread_defaults() const noexcept {
         index_limits_t result = *this;
         index_limits_t const defaults;
@@ -1727,6 +1768,14 @@ struct index_limits_t {
         return result;
     }
 };
+
+
+
+
+
+
+
+
 
 struct index_update_config_t {
     /// @brief Hyper-parameter controlling the quality of indexing.
@@ -1826,7 +1875,7 @@ struct index_config_vamana_t
 // al momento de construirlo o insertar nuevos elementos.
 struct index_update_config_vamana_t
 {
-    /// @brief Variable que controla la cantidad de nodos explorados durante la construccion o actualizacion del grafo o al insertar nodos
+    /// @brief Variable que controla la cantidad maxima de nodos explorados durante la construccion o actualizacion del grafo o al insertar nodos
     //Usamos la expansion por defecto si no se especifica una, la cual es de 128
     //Se le denomina "L" en el articulo
     std::size_t L_updt = default_expansion_add();
@@ -1844,7 +1893,7 @@ struct index_update_config_vamana_t
 // de nodos que pueden expandirse en la busqueda.
 struct index_search_config_vamana_t
 {
-    /// @brief Variable que controla la cantidad de nodos explorados durante la busqueda de una consulta en el grafo
+    /// @brief Variable que controla la cantidad maxima de nodos explorados durante la busqueda de una consulta en el grafo
     //Usamos la expansion por defecto si no se especifica una, la cual es de 64
     //Tambien se le denomina "L" en el articulo, solo que se pasa con otro valor
     std::size_t L_srch = default_expansion_search();
@@ -2448,8 +2497,86 @@ class index_gt {
         // clang-format on
     };
 
+
+
+
+
+
+
+
+
+    /// @brief ADAPTAMOS EL ITERADOR DE USEARCH PARA QUE FUNCIONE CON NODES_VAMANA QUE ES LA ESTRUCTURA DONDE SE
+    //GUARDAN LOS NODOS DE VAMANA
+    template <typename ref_at, typename index_at> class vamana_member_iterator_gt
+    {
+        using ref_t = ref_at;
+        using index_t = index_at;
+
+        friend class index_gt;
+        vamana_member_iterator_gt() noexcept {}
+        vamana_member_iterator_gt(index_t* index, compressed_slot_t slot) noexcept : index_(index), slot_(slot) {}
+
+        //Los cambios son pasar de node_at_(slot_) a node_at_vamana(slot_)
+        template <int> ref_t call_key(std::true_type) const noexcept
+        {
+            return ref_t{index_->node_at_vamana(slot_).ckey(), slot_};
+        }
+        template <int> ref_t call_key(std::false_type) const noexcept
+        {
+            return ref_t{index_->node_at_vamana(slot_).key(), slot_};
+        }
+
+        index_t* index_{};
+        compressed_slot_t slot_{};
+
+      public:
+        using iterator_category = std::random_access_iterator_tag;
+        using value_type = ref_t;
+        using difference_type = std::ptrdiff_t;
+        using pointer = void;
+        using reference = ref_t;
+
+        //Tambien cambiamos el node_at_ por node_at_vamana
+        reference operator*() const noexcept { return call_key<0>(std::is_const<index_t>()); }
+        vector_key_t key() const noexcept { return index_->node_at_vamana(slot_).ckey(); }
+
+        friend inline compressed_slot_t get_slot(vamana_member_iterator_gt const& it) noexcept { return it.slot_; }
+        friend inline vector_key_t get_key(vamana_member_iterator_gt const& it) noexcept { return it.key(); }
+
+        // clang-format off
+        vamana_member_iterator_gt operator++(int) noexcept { vamana_member_iterator_gt old(index_, slot_); ++(*this); return old; }
+        vamana_member_iterator_gt operator--(int) noexcept { vamana_member_iterator_gt old(index_, slot_); --(*this); return old; }
+        vamana_member_iterator_gt operator+(difference_type d) noexcept { return vamana_member_iterator_gt(index_, static_cast<compressed_slot_t>(static_cast<std::size_t>(slot_) + d)); }
+        vamana_member_iterator_gt operator-(difference_type d) noexcept { return vamana_member_iterator_gt(index_, static_cast<compressed_slot_t>(static_cast<std::size_t>(slot_) - d)); }
+        vamana_member_iterator_gt& operator++() noexcept { slot_ = static_cast<compressed_slot_t>(static_cast<std::size_t>(slot_) + 1); return *this; }
+        vamana_member_iterator_gt& operator--() noexcept { slot_ = static_cast<compressed_slot_t>(static_cast<std::size_t>(slot_) - 1); return *this; }
+        vamana_member_iterator_gt& operator+=(difference_type d) noexcept { slot_ = static_cast<compressed_slot_t>(static_cast<std::size_t>(slot_) + d); return *this; }
+        vamana_member_iterator_gt& operator-=(difference_type d) noexcept { slot_ = static_cast<compressed_slot_t>(static_cast<std::size_t>(slot_) - d); return *this; }
+        bool operator==(vamana_member_iterator_gt const& other) const noexcept { return index_ == other.index_ && slot_ == other.slot_; }
+        bool operator!=(vamana_member_iterator_gt const& other) const noexcept { return index_ != other.index_ || slot_ != other.slot_; }
+        // clang-format on
+    };
+
+
+
+
+
+
+
+
+
     using member_iterator_t = member_iterator_gt<member_ref_t, index_gt>;
     using member_citerator_t = member_iterator_gt<member_cref_t, index_gt const>;
+
+
+
+
+    /// @brief USAMOS UN ALIAS PARA LOS NUEVOS ITERADORES QUE FUNCIONAN CON LOS NODOS DE VAMANA
+    using vamana_member_iterator_t = vamana_member_iterator_gt<member_ref_t, index_gt>;
+    using vamana_member_citerator_t = vamana_member_iterator_gt<member_cref_t, index_gt const>;
+
+
+
 
     // STL compatibility:
     using value_type = vector_key_t;
@@ -2493,7 +2620,7 @@ class index_gt {
 
 
 
-    /// @brief ADAPTACION DE HEADER PARA VAMANA RETORNA EL ESPACIO QUE VA A RESERVAR
+    /// @brief ADAPTACION DE HEADER PARA VAMANA, RETORNA EL ESPACIO QUE VA A RESERVAR EL HEADER QUE GUARDA LA KEY
     //Respecto a HNSW aqui eliminamos el sizeof(level_t) pues Vamana es de 1 sola capa
     static constexpr std::size_t node_head_vamana_bytes_() { return sizeof(vector_key_t); }
 
@@ -2560,11 +2687,11 @@ class index_gt {
 
 
 
-    //ADAPTACION DE NODO A VAMANA
-    /// @brief Estructura para acceder a los nodos mediante un puntero a un bloque compacto de bytes
+    /// @brief ADAPTACION DE NODO USANDO LOS ELEMENTOS DE VAMANA (SOLO TAPE, YA NO NIVEL PUES ES UN GRAFO PLANO)
+    // Estructura para acceder a los nodos mediante un puntero a un bloque compacto de bytes
     class node_vamana_t
     {
-        /// @brief Puntero al inicio de memoria de este bloque
+        /// @brief Puntero al inicio de memoria de este bloque de memoria que tiene el contenido del nodo
         byte_t* tape_{};
 
       public:
@@ -2580,7 +2707,7 @@ class index_gt {
         //Comprueba si el puntero apunta a una direccion valida
         explicit operator bool() const noexcept { return tape_; }
 
-        //Constructores default para copiar el puntero a tape_ del otro grafo
+        //Constructores default para apuntar el puntero al tape_ del otro nodo
         node_vamana_t() = default;
         node_vamana_t(node_vamana_t const&) = default;
         node_vamana_t& operator=(node_vamana_t const&) = default;
@@ -2611,15 +2738,29 @@ class index_gt {
     static_assert(std::is_trivially_copy_constructible<node_t>::value, "Nodes must be light!");
     static_assert(std::is_trivially_destructible<node_t>::value, "Nodes must be light!");
 
+
+
+
+
+
+
+
+
     /**
      *  @brief  A slice of the node's tape, containing a the list of neighbors
      *          for a node in a single graph level. It's pre-allocated to fit
      *          as many neighbors "slots", as may be needed at the target level,
      *          and starts with a single integer `neighbors_count_t` counter.
      */
-    class neighbors_ref_t {
+     /// @brief REUTILIZAMOS LA CLASE NEIGHBORS_REF_T YA QUE NO TIENE ELEMENTOS DE HNSW, SOLO SE ENCARGA DE
+     //ADMINISTRAR LOS NODOS VECINOS ALMACENADOS EN LA MEMORIA (SLOTS)
+    class neighbors_ref_t
+    {
+        //Como vemos tiene su char* donde va a almacenar el contador de vecinos y los slots de los nodos
         byte_t* tape_;
 
+        //Calcula la distancia en la que se encuentra el vecino de indice i, para ello toma en cuenta el espacio
+        //que ocupa el contador y todos los nodos hasta ese punto
         static constexpr std::size_t shift(std::size_t i = 0) noexcept {
             return sizeof(neighbors_count_t) + sizeof(compressed_slot_t) * i;
         }
@@ -2629,6 +2770,8 @@ class index_gt {
         using const_iterator = misaligned_ptr_gt<compressed_slot_t const>;
         using value_type = compressed_slot_t;
 
+        //Funciones que devuelven un puntero a un lugar de la memoria, tanto para modificar como solo para leer
+        //(cbegin y cend)
         neighbors_ref_t(byte_t* tape) noexcept : tape_(tape) {}
         misaligned_ptr_gt<compressed_slot_t> begin() noexcept { return tape_ + shift(); }
         misaligned_ptr_gt<compressed_slot_t> end() noexcept { return begin() + size(); }
@@ -2636,20 +2779,32 @@ class index_gt {
         misaligned_ptr_gt<compressed_slot_t const> end() const noexcept { return begin() + size(); }
         misaligned_ptr_gt<compressed_slot_t const> cbegin() noexcept { return tape_ + shift(); }
         misaligned_ptr_gt<compressed_slot_t const> cend() noexcept { return cbegin() + size(); }
+
+        //Funcion para acceder a un vecino en especifico
         compressed_slot_t operator[](std::size_t i) const noexcept {
             return misaligned_load<compressed_slot_t>(tape_ + shift(i));
         }
+
+        //Retorna la cantidad de vecinos
         std::size_t size() const noexcept { return misaligned_load<neighbors_count_t>(tape_); }
+
+        //Se pone en 0 toda la memoria ocupada
         void clear() noexcept {
             neighbors_count_t n = misaligned_load<neighbors_count_t>(tape_);
             std::memset(tape_, 0, shift(n));
             misaligned_store<neighbors_count_t>(tape_, 0);
         }
+
+        //Primero encontrados la cantidad de vecinos que hay, inicializamos el tape_ al final, y ubicamos ahi el slot,
+        //luego se suma 1 al contador de vecinos
         void push_back(compressed_slot_t slot) noexcept {
             neighbors_count_t n = misaligned_load<neighbors_count_t>(tape_);
             misaligned_store<compressed_slot_t>(tape_ + shift(n), slot);
             misaligned_store<neighbors_count_t>(tape_, n + 1);
         }
+
+        //Eliminar nodos solo si cumplen una condicion especifica, luego reubica los espacios dejados vacios
+        //y actualiza el contador
         template <typename allow_slot_at> std::size_t erase_if(allow_slot_at&& allow_slot) noexcept {
             std::size_t old_count = misaligned_load<neighbors_count_t>(tape_);
             std::size_t removed_count = 0;
@@ -2665,6 +2820,14 @@ class index_gt {
             return removed_count;
         }
     };
+
+
+
+
+
+
+
+
 
     /**
      *  @brief  A package of all kinds of temporary data-structures, that the threads
@@ -2728,10 +2891,14 @@ class index_gt {
 
 
 
+
     /// @brief ADAPTAMOS LA ESTRUCTURA DE CONTEXT_T A VAMANA, GUARDA ESTRUCTURAS PARA ALMACENAR LOS CANDIDATOS
     //SELECCIONADOS Y POR EXPLORAR ADEMAS DE PODER SER USADA POR LOS THREADS
     struct usearch_align_m context_vamana_t
     {
+        //Agregamos esta estructura tambien para los nodos expandidos que se van a almacenar en el greedysearch
+        std::vector<compressed_slot_t> expanded_nodes{};
+
         top_candidates_t top_candidates{};
         top_candidates_t top_for_refine{};
         next_candidates_t next_candidates{};
@@ -2745,7 +2912,7 @@ class index_gt {
         template <typename value_at, typename metric_at, typename entry_at> //
         inline distance_t measure(value_at const& first, entry_at const& second, metric_at&& metric) noexcept {
             static_assert( //
-                std::is_same<entry_at, member_cref_t>::value || std::is_same<entry_at, member_citerator_t>::value,
+                std::is_same<entry_at, member_cref_t>::value || std::is_same<entry_at, vamana_member_citerator_t>::value,
                 "Unexpected type");
 
             computed_distances++;
@@ -2756,7 +2923,7 @@ class index_gt {
         template <typename metric_at, typename entry_at> //
         inline distance_t measure(entry_at const& first, entry_at const& second, metric_at&& metric) noexcept {
             static_assert( //
-                std::is_same<entry_at, member_cref_t>::value || std::is_same<entry_at, member_citerator_t>::value,
+                std::is_same<entry_at, member_cref_t>::value || std::is_same<entry_at, vamana_member_citerator_t>::value,
                 "Unexpected type");
 
             computed_distances++;
@@ -3074,6 +3241,16 @@ class index_gt {
     member_cref_t at(compressed_slot_t slot) const noexcept { return {nodes_[slot].ckey(), slot}; }
     member_iterator_t iterator_at(compressed_slot_t slot) noexcept { return {this, slot}; }
     member_citerator_t citerator_at(compressed_slot_t slot) const noexcept { return {this, slot}; }
+
+
+
+
+    /// @brief ADAPTAMOS EL CITERATOR_AT PARA QUE FUNCIONE CON LOS NODOS DE VAMANA, DEVOLVIENDO SU SLOT DESDE
+    //NODES_VAMANA
+    vamana_member_citerator_t vamana_citerator_at(compressed_slot_t slot) const noexcept { return {this, slot}; }
+
+
+
 
     /**
      *  @brief  A read-only random-access range over the neighbors of a single
@@ -3393,7 +3570,7 @@ class index_gt {
     //index_limits_t no utiliza ningun concepto de HNSW por ende se puede reutilizar perfectamente
     bool try_vamana_reserve(index_limits_t limits) usearch_noexcept_m
     {
-        //Elegir el valor mas alto entre los limites anteriores y los de ahora para ver si se puede reservar memoria
+        //Elegir el valor mas alto entre los limites anteriores y los de ahora para no perder recursos
         limits.threads_add = (std::max)(limits.threads_add, limits_.threads_add);
         limits.threads_search = (std::max)(limits.threads_search, limits_.threads_search);
 
@@ -3403,7 +3580,7 @@ class index_gt {
             && limits.members <= limits_.members)
             return true;
 
-        //Si no queremos agregar mas nodos pero si usar los nuevos valores de la cantidad de threads disponibles
+        //Si no queremos agregar nodos pero si usar los nuevos valores de la cantidad de threads disponibles
         if (!limits.members && !size()) {
             limits_ = limits;
             return true;
@@ -4858,6 +5035,16 @@ class index_gt {
 
     inline neighbors_ref_t neighbors_base_(node_t node) const noexcept { return {node.neighbors_tape()}; }
 
+
+
+
+    /// @brief ADAPTAMOS LA FUNCION DE NEIGHBORS_BASE QUE OBTIENE LA REGION DE MEMORIA CON LOS VECINOS DEL NODO
+    //en este caso solo cambiamos node_t por node_vamana_t
+    inline neighbors_ref_t neighbors_vamana_(node_vamana_t node) const noexcept { return {node.neighbors_tape()}; }
+
+
+
+
     inline neighbors_ref_t neighbors_non_base_(node_t node, level_t level) const noexcept {
         usearch_assert_m(level > 0 && level <= node.level(), "Linking to missing level");
         return {node.neighbors_tape() + pre_.neighbors_base_bytes + (level - 1) * pre_.neighbors_bytes};
@@ -5355,6 +5542,124 @@ class index_gt {
 
         return true;
     }
+
+
+
+
+
+
+
+
+
+    /// @brief ADAPTAMOS LA BUSQUEDA EN LA BASE DE USEARCH PARA IMPLEMENTAR GREEDYSEARCH, USAMOS UN VECTOR QUE
+    //GUARDE LOS NODOS EXPANDIDOS PARA PASARLO A ROBUSTPRUNE, UNA ESTRUCTURA DE NODOS VISITADOS PARA NO
+    //DUPLICARLOS EN L_NEXT Y L_TOP, L_NEXT QUE GUARDA LOS CANDIDATOS PENDIENTES A EXPLORAR, Y L_TOP QUE GUARDA
+    //LOS MEJORES CANDIDATOS, EL OBJETIVO ES ENCONTRAR LOS NODOS MAS CERCANOS A LA QUERY Y OBTENER LOS NODOS
+    //EXPANDIDOS
+    template <typename value_at, typename metric_at, typename predicate_at, typename prefetch_at>
+    bool greedy_search_vamana_(                                                               //
+        value_at&& query, metric_at&& metric, predicate_at&& predicate, prefetch_at&& prefetch, //
+        compressed_slot_t start_slot, std::size_t expansion, context_vamana_t& context) const usearch_noexcept_m
+    {
+        //Instanciamos el vector donde guardaremos los nodos expandidos
+        std::vector<compressed_slot_t>& V_nodes = context.expanded_nodes;
+
+        visits_hash_set_t& visit = context.visits;
+        next_candidates_t& L_next = context.next_candidates; // pop min, push
+        top_candidates_t& L_top = context.top_candidates;    // pop max, push
+
+        std::size_t const L_search = expansion;
+
+        //Si quieren buscar los 0 vecinos mas cercanos pues se termina en false
+        if (!L_search)
+            return false;
+
+        //Limpiamos las estructuras por si tienen residuos anteriores
+        V_nodes.clear();
+        visit.clear();
+        L_next.clear();
+        L_top.clear();
+
+        //Reservamos en el peor caso donde el nodo tenga la máxima cantidad de vecinos, y un espacio adicional
+        if (!visit.reserve(config_vamana.R + 1u))
+            return false;
+
+        //Sacamos la distancia del nodo de inicio para meterlo en las estructuras
+        distance_t radius = context.measure(query, vamana_citerator_at(start_slot), metric);
+
+        //Nos aseguramos de que ambas estructuras hayan sido reservadas correctamente desde antes
+        usearch_assert_m(L_next.capacity(), "The `max_heap_gt` must have been reserved in the search entry point");
+        usearch_assert_m(L_top.capacity(), "The buffer_gt must hava been reserved in the search entry point");
+
+        //Metemos el nodo inicial con su distancia respectivamente
+        L_next.insert_reserved({-radius, start_slot});
+        L_top.insert_reserved({radius, start_slot});
+
+        //Reservamos la cantidad de todos los nodos que guarda el indice, y luego metemos el nodo inicial a los
+        //visitados
+        V_nodes.reserve(nodes_count_.load());
+        visit.set(start_slot);
+
+        while (!L_next.empty())
+        {
+            candidate_t candidate = L_next.top();
+            L_next.pop();
+
+            
+
+            bool considered = false;
+
+            for (std::size_t i = 0; i < L_top.size(); i++)
+            {
+                if (L_top.data()[i].slot == candidate.slot)
+                {
+                    considered = true;
+                    break;
+                }
+            }
+
+            if (considered == 0)
+                continue;
+
+
+
+            context.iteration_cycles++;
+            V_nodes.push_back(candidate.slot);
+            
+
+            neighbors_ref_t candidate_neighbors = neighbors_vamana_(node_at_vamana(candidate.slot));
+
+            // Assume the worst-case when reserving memory
+            if (!visit.reserve(visit.size() + candidate_neighbors.size()))
+                return false;
+
+            for (compressed_slot_t successor_slot : candidate_neighbors)
+            {
+                if (visit.set(successor_slot))
+                    continue;
+
+                distance_t successor_dist = context.measure(query, vamana_citerator_at(successor_slot), metric);
+                if (L_top.size() < L_search || successor_dist < radius) 
+                {
+                    // This can substantially grow our priority queue:
+                    if (!L_next.insert({-successor_dist, successor_slot}))
+                        return false;
+                    L_top.insert({successor_dist, successor_slot}, L_search);
+                    radius = L_top.top().distance;
+                }
+            }
+        }
+
+        return true;
+    }
+
+
+
+
+
+
+
+
 
     /**
      *  @brief  Iterates through all members, without actually touching the index.
