@@ -2897,6 +2897,7 @@ class index_gt {
     struct usearch_align_m context_vamana_t
     {
         //Agregamos esta estructura tambien para los nodos expandidos que se van a almacenar en el greedysearch
+        //y luego utilizar en el robustprune
         std::vector<compressed_slot_t> expanded_nodes{};
 
         top_candidates_t top_candidates{};
@@ -5568,7 +5569,7 @@ class index_gt {
         next_candidates_t& L_next = context.next_candidates; // pop min, push
         top_candidates_t& L_top = context.top_candidates;    // pop max, push
 
-        std::size_t const L_search = expansion;
+        std::size_t L_search = expansion;
 
         //Si quieren buscar los 0 vecinos mas cercanos pues se termina en false
         if (!L_search)
@@ -5650,6 +5651,307 @@ class index_gt {
             }
         }
 
+        return true;
+    }
+
+    /// @brief CREAMOS LA FUNCION QUE SE ENCARGA DE MANEJAR LAS CONEXIONES DE CADA NODO ROBUSTPRUNE,
+    //SE ENCARGA DE VER LOS MEJORES VECINOS DE UN NODO DISCRIMINANDO ENTRE SUS VECINOS ACTUALES Y SUS NODOS
+    //MAS CERCANOS, APLICANDO UNA PODA DE TOLERANCIA CON ALPHA
+    template <typename value_at, typename metric_at, typename prefetch_at = dummy_prefetch_t>
+    bool robust_prune_vamana_(                                //
+        value_at&& p, compressed_slot_t p_slot, metric_at&& metric, //
+        prefetch_at&& prefetch, double alpha, context_vamana_t& context) const noexcept
+    {
+        //Declaramos las estructuras que referenciaremos y usaremos
+        std::vector<compressed_slot_t>& V_nodes = context.expanded_nodes;
+        std::vector<candidate_t> candidates;
+        neighbors_ref_t neighbors = neighbors_vamana_(node_at_vamana(p_slot));
+        visits_hash_set_t visit{};
+
+        //Vemos si es posible reservar el espacio que usaremos en algunas de estas estructuras
+        try
+        {
+            candidates.reserve(V_nodes.size() + neighbors.size());
+        }
+        catch (std::bad_alloc const&)
+        {
+            return false;
+        }
+
+        if (!visit.reserve(V_nodes.size() + neighbors.size()))
+            return false;
+
+        //Ponemos tanto los vecinos actuales como los nodos mas cercanos en un solo conjunto de candidatos
+        for (compressed_slot_t iterator_ngbors : neighbors)
+        {
+            if (iterator_ngbors == p_slot || visit.set(iterator_ngbors))
+                continue;
+
+            distance_t distance = context.measure(p, vamana_citerator_at(iterator_ngbors), metric);
+
+            candidates.push_back({distance, iterator_ngbors});
+        }
+        for (compressed_slot_t iterator_exp : V_nodes)
+        {
+            if (iterator_exp == p_slot || visit.set(iterator_exp))
+                continue;
+
+            distance_t distance = context.measure(p, vamana_citerator_at(iterator_exp), metric);
+
+            candidates.push_back({distance, iterator_exp});
+        }
+
+        //Limpiamos los vecinos actuales para poner los mejores
+        neighbors.clear();
+
+        //Mientras la lista de candidatos todavia tenga pendientes
+        while (!candidates.empty())
+        {
+            //Encontramos el candidato mas cercano
+            std::size_t best = 0;
+
+            for (std::size_t i = 1; i < candidates.size(); i++)
+            {
+                if (candidates[i].distance < candidates[best].distance)
+                    best = i;
+            }
+
+            candidate_t p_best = candidates[best];
+            neighbors.push_back(p_best.slot);
+
+            if (neighbors.size() == config_vamana.R)
+                break;
+
+            candidates[best] = candidates.back();
+            candidates.pop_back();
+
+            for (std::size_t i = 0; i < candidates.size();)
+            {
+                distance_t distance_nodes = context.measure(
+                    vamana_citerator_at(p_best.slot), vamana_citerator_at(candidates[i].slot), metric);
+
+                if (alpha * distance_nodes <= candidates[i].distance)
+                {
+                    candidates[i] = candidates.back();
+                    candidates.pop_back();
+                }
+                else
+                    i++;
+            }
+        }
+
+        return true;
+    }
+
+
+    /// @brief ADAPTAMOS LA FUNCION PARA INICIALIZAR EL INDICE DE VAMANA CON SU CONFIGURACION VACIA
+    static state_result_t make_vamana( //
+        index_config_vamana_t config = {}, dynamic_allocator_t dynamic_allocator = {},
+        tape_allocator_t tape_allocator = {}) noexcept
+    {
+        //Vemos si los parametros elegidos (R) son validos
+        state_result_t result;
+        result.error = config.validate();
+        if (result.error)
+            return result;
+
+        //Creamos el indice con un asignador de memoria dinamico y ???? por defecto
+        index_gt index(config, std::move(dynamic_allocator), std::move(tape_allocator));
+        index.nodes_count_ = 0u;
+        index.entry_slot_ = 0u;
+
+        //???
+        result.index = std::move(index);
+        return result;
+    }
+
+    /// @brief CREAMOS LA FUNCION PARA CONSTRUIR UN INDICE VAMANA, CREANDO LOS NODOS, HACIENDO CONEXIONES ALEATORIAS
+    //Y LUEGO APLICANDO GREEDYSEARCH, ROBUSTPRUNE Y REVERSE_LINKS PARA AFINAR EL GRAFO
+    template <typename entry_at, typename metric_at>
+    error_t vamana_build(entry_at&& points, metric_at& metric, index_update_config_vamana_t config = {})
+    {
+        //Instanciamos el R y guardamos la cantidad de puntos n una variable
+        std::size_t R = config_vamana.R;
+        std::size_t n = points.size();
+
+        //Se configura un espacio reservado para la cantidad de nodos que insertaremos (n) y la cantidad de threads
+        if (!try_vamana_reserve(index_limits_t(n, 1)))
+            return "Error al reservar memoria";
+
+        //Creamos los nodos de vamana asignandoles una key y la cantidad de vecinos que pueden tener
+        for (std::size_t i = 0; i < n; i++)
+        {
+            node_vamana_t node = node_vamana_make_(static_cast<vector_key_t>(i), R);
+
+            if (!node)
+            {
+                clear_vamana();
+                return "Error al crear nodo";
+            }
+
+            //Aumentamos el contador y insertamos el nodo en la estructura que los guarda
+            nodes_vamana[i] = node;
+            nodes_count_++;
+        }
+
+        //Configuracion para generar conexiones aleatorias en los nodos
+        std::mt19937 gen(25);
+
+        //Creamos un vector para randomizar despues su orden y asignar las conexiones
+        std::vector<compressed_slot_t> slots(n);
+        std::iota(slots.begin(), slots.end(), 0);
+
+        for (std::size_t i = 0; i < n; i++)
+        {
+            //Randomizamos el orden del vector
+            std::shuffle(slots.begin(), slots.end(), gen);
+
+            std::size_t inserted = 0;
+
+            //Creamos un puntero a los del nodo
+            neighbors_ref_t vecinos_random = neighbors_vamana_(node_at_vamana(i));
+
+            //Asignamos la conectividad dependiendo del numero de nodos, si es mayor a R lo limitamos, si es menor
+            //pues elegimos la cantidad de nodos maxima que tenemos
+            std::size_t conectividad_max = std::min(R, n-1);
+            for (compressed_slot_t slot : slots)
+            {
+                if (slot == i)
+                    continue;
+
+                if (conectividad_max <= inserted)
+                    break;
+
+                vecinos_random.push_back(slot);
+                inserted++;
+            }
+        }
+
+        //Preparamos el numero mas grande disponible en distancia para luego elegir el centroide
+        distance_t menor_suma = std::numeric_limits<distance_t>::max();
+
+        //Creamos un contexto para poder usar las estructras
+        context_vamana_t* context_ptr = context_or_null_vamana(config.thread);
+
+        if (!context_ptr)
+            return "No hay un contexto en este thread";
+
+        context_vamana_t& context = *context_ptr;
+
+        //Iniciamos el medoid en el indice 0
+        compressed_slot_t medoid = 0;
+
+        //Comparamos distancias de este medoid contra todos
+        for (std::size_t i = 0; i < n; i++)
+        {
+            distance_t suma = 0;
+
+            for (std::size_t j = 0; j < n; j++)
+            {
+                suma += context.measure(vamana_citerator_at(i), vamana_citerator_at(j), metric);
+            }
+
+            if (suma < menor_suma)
+            {
+                menor_suma = suma;
+                medoid = static_cast<compressed_slot_t>(i);
+            }
+        }
+
+        //Asignamos el punto de entrada como el medoid seleccionado
+        entry_slot_ = medoid;
+
+        //Volvemos a randomizar un vector para construir sus vecinos
+        std::vector<compressed_slot_t> azar(n);
+
+        std::iota(azar.begin(), azar.end(), 0);
+        std::shuffle(azar.begin(), azar.end(), gen);
+        dummy_predicate_t predicate{};
+        dummy_prefetch_t prefetch{};
+
+        if (!context.next_candidates.reserve(config.L_updt) || !context.top_candidates.reserve(config.L_updt))
+            return "Error al reservar espacio en las estructuras";
+
+        //Refinamos el grafo usando greedysearch, robustprune y reverselink
+        for (compressed_slot_t node : azar)
+        {
+            bool ok = greedy_search_vamana_(
+                vamana_citerator_at(node), metric, predicate, prefetch, entry_slot_, config.L_updt, context);
+
+            if (!ok)
+                return "Error en la busqueda de vecinos";
+
+            ok = robust_prune_vamana_(vamana_citerator_at(node), node, metric, prefetch, config.alpha, context);
+            if (!ok)
+                return "Error en la poda";
+
+            ok = form_reverse_links_vamana(metric, node, prefetch, config.alpha, context);
+
+            if (!ok)
+                return "Error en los enlaces inversos";
+        }
+
+        return {};
+    }
+
+
+    /// @brief FUNCION PARA QUE, CREADO UN NODO Y SELECCIONADOS SUS VECINOS, VEAMOS SI ESTOS VECINOS PUEDEN A SU VEZ
+    //TENER DE VECINO A ESTE NUEVO NODO
+    template <typename metric_at, typename prefetch_at>
+    bool form_reverse_links_vamana( //
+        metric_at&& metric, compressed_slot_t new_slot, prefetch_at&& prefetch, double alpha,
+        context_vamana_t& context) usearch_noexcept_m
+    {
+        //Instanciamos la maxima cantidad de vecinos que puede tener un nodo
+        std::size_t connectivity = config_vamana.R;
+
+        //Apuntamos a la lista de vecinos actual que tiene el nodo
+        node_vamana_t actual_node = node_at_vamana(new_slot);
+        neighbors_ref_t actual_neighbors = neighbors_vamana_(actual_node);
+
+        //Guardamos los nodos expandidos por si debemos reutilizarlos
+        std::vector<compressed_slot_t> old_expanded_nodes = std::move(context.expanded_nodes);
+
+        //Por cada nodo vemos si tiene espacio para conectarse al nodo insertado, sino, igual lo insertamos pero luego
+        //podamos para tener las mejores conexiones
+        for (compressed_slot_t neighbor : actual_neighbors)
+        {
+            node_lock_t close_lock = node_lock_(neighbor);
+            node_vamana_t close_node = node_at_vamana(neighbor);
+            neighbors_ref_t close_header = neighbors_vamana_(close_node);
+
+            usearch_assert_m(close_header.size() <= connectivity, "Overflow en un nodo");
+            usearch_assert_m(neighbor != new_slot, "Self-loops are impossible");
+
+            //Comprobar si el vecino ya tiene al nodo actual como vecino tambien
+            if (std::find_if(close_header.begin(), close_header.end(),
+                [new_slot](compressed_slot_t slot) { return slot == new_slot; }) != close_header.end())
+            {
+                continue;
+            }
+
+            //Si la conectividad que tiene el vecino es menor a R solo insertamos el nodo
+            if (close_header.size() < connectivity)
+            {
+                close_header.push_back(new_slot);
+                continue;
+            }
+
+            //Si su conectividad es R pues añadimos el nodo a expanded_nodes para luego afinarlo con robustprune
+            context.expanded_nodes.clear();
+            context.expanded_nodes.push_back(new_slot);
+
+            if (!robust_prune_vamana_(
+                vamana_citerator_at(neighbor), neighbor, metric, prefetch, alpha, context))
+            {
+                //Volvemos a usar los nodos expandidos antiguos por si ocurre un error enn robustprune
+                context.expanded_nodes = std::move(old_expanded_nodes);
+                return false;
+            }
+        }
+
+        //Volvemos a usar los nodos expandidos antiguos
+        context.expanded_nodes = std::move(old_expanded_nodes);
         return true;
     }
 
