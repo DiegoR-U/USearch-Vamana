@@ -1095,6 +1095,67 @@ class index_dense_gt {
         return typed_->reserve(limits);
     }
 
+
+
+
+
+
+
+
+
+    error_t kmeans(std::size_t k, std::size_t iteraciones)
+    {
+        if (!typed_)
+            return "Falta inicializar el indice";
+
+        std::size_t n = typed_->size();
+
+        struct fila_vector
+        {
+            byte_t const* ptr_vector;
+
+            float operator[](std::size_t d) const
+            {
+                float valor;
+
+                std::memcpy(&valor, ptr_vector + (d * sizeof(float)), sizeof(float));
+
+                return valor;
+            }
+        };
+
+        struct V_lookup
+        {
+            vectors_lookup_t const& look;
+
+            fila_vector operator[](std::size_t slot) const
+            {
+                return fila_vector{look[slot]};
+            }
+        };
+
+        if (vectors_lookup_.size() < n)
+            return "Faltan vectores";
+
+        for (std::size_t i = 0; i < n; i++)
+        {
+            if (vectors_lookup_[i] == nullptr)
+                return "Vector no identificado";
+        }
+
+        V_lookup vectores{vectors_lookup_};
+
+        return typed_->kmeans(vectores, k, metric_.dimensions(), iteraciones);
+    }
+
+
+
+
+
+
+
+
+
     void reserve(index_limits_t limits) {
         if (!try_reserve(limits))
             usearch_raise_runtime_error("failed to reserve memory");
