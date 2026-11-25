@@ -2603,6 +2603,8 @@ class index_gt {
         sizeof(typename tape_allocator_traits_t::value_type) == 1, //
         "Tape allocator must allocate separate addressable bytes");
 
+
+
   private:
     /**
      *  @brief  Integer for the number of node neighbors at a specific level of the
@@ -2733,17 +2735,10 @@ class index_gt {
 
 
 
-
+    
 
     static_assert(std::is_trivially_copy_constructible<node_t>::value, "Nodes must be light!");
     static_assert(std::is_trivially_destructible<node_t>::value, "Nodes must be light!");
-
-
-
-
-
-
-
 
 
     /**
@@ -2820,13 +2815,6 @@ class index_gt {
             return removed_count;
         }
     };
-
-
-
-
-
-
-
 
 
     /**
@@ -2949,13 +2937,6 @@ class index_gt {
     };
 
 
-
-
-
-
-
-
-
     /// @brief  Componente que indica la cantidad de nodos que podemos insertar al grafo
     mutable std::atomic<std::size_t> nodes_capacity_{};
 
@@ -3053,7 +3034,6 @@ class index_gt {
 
 
 
-
     /// @brief REUTILIZAMOS LA FUNCION QUE NOS DEVUELVE EL CONTEXTO DE UN THREAD
     context_vamana_t* context_or_null_vamana(std::size_t thread) noexcept
     {
@@ -3062,7 +3042,7 @@ class index_gt {
     }
 
     /// @brief REUTILIZAMOS LA FUNCION QUE DEVUELVE CONTEXTO DE UN THREADy PERO ESTA VEZ SOLO LECTURA
-    context_vamana_t const* context_or_null_vamana(std::size_t thread) const noexcept 
+    context_vamana_t const* context_or_null_vamana(std::size_t thread) const noexcept
     {
         //Solo cambiamos el contexts_ por contexts_vamana
         return thread < contexts_vamana.size() ? contexts_vamana.data() + thread : nullptr;
@@ -3589,10 +3569,17 @@ class index_gt {
         limits.threads_add = (std::max)(limits.threads_add, limits_.threads_add);
         limits.threads_search = (std::max)(limits.threads_search, limits_.threads_search);
 
+        //Evitar que se solicite menos espacio que el que ya está almacenado
+        limits.members = (std::max)(limits.members, nodes_vamana.size());
+        limits.members = (std::max)(limits.members, limits_.members);
+
         //Verificamos si ya tenemos capacidad suficiente para hacer la reserva
         if (limits.threads_add <= limits_.threads_add          //
             && limits.threads_search <= limits_.threads_search //
-            && limits.members <= limits_.members)
+            && limits.members <= limits_.members
+            && nodes_vamana && contexts_vamana
+            && limits.members <= nodes_vamana.size()
+            && limits.threads() <= contexts_vamana.size())
             return true;
 
         //Si no queremos agregar nodos pero si usar los nuevos valores de la cantidad de threads disponibles
@@ -3626,12 +3613,221 @@ class index_gt {
         return true;
     }
 
+
     /// @brief LLAMADA PUBLICA A KMEANS_VAMANA PARA QUE TYPED_ DE INDEX_DENSE PUEDE ACCEDER A LA FUNCION PRIVADA
     template<typename vector_at>
     error_t kmeans(vector_at&& vectores, std::size_t k, std::size_t dimensiones, std::size_t iteraciones)
     {
         return kmeans_vamana_(std::forward<vector_at>(vectores), size(), k, dimensiones, iteraciones);
     }
+
+
+    /// @brief CREAMOS LA FUNCION PARA CONSTRUIR UN INDICE VAMANA, CREANDO LOS NODOS, HACIENDO CONEXIONES ALEATORIAS
+    //Y LUEGO APLICANDO GREEDYSEARCH, ROBUSTPRUNE Y REVERSE_LINKS PARA AFINAR EL GRAFO
+    template <typename entry_at, typename metric_at>
+    error_t vamana_build(entry_at&& points, metric_at& metric, index_update_config_vamana_t config = {})
+    {
+        //Instanciamos el R y guardamos la cantidad de puntos n una variable
+        std::size_t R = config_vamana.R;
+        std::size_t n = points.size();
+
+        //Se configura un espacio reservado para la cantidad de nodos que insertaremos (n) y la cantidad de threads
+        if (!try_vamana_reserve(index_limits_t(n, 1)))
+            return "Error al reservar memoria";
+
+        //Creamos los nodos de vamana asignandoles una key y la cantidad de vecinos que pueden tener
+        for (std::size_t i = 0; i < n; i++)
+        {
+            node_vamana_t node = node_vamana_make_(static_cast<vector_key_t>(i), R);
+
+            if (!node)
+            {
+                clear_vamana();
+                return "Error al crear nodo";
+            }
+
+            //Aumentamos el contador y insertamos el nodo en la estructura que los guarda
+            nodes_vamana[i] = node;
+            nodes_count_++;
+        }
+
+        //Configuracion para generar conexiones aleatorias en los nodos
+        std::mt19937 gen(25);
+
+        //A cada nodo le generaremos sus vecinos aleatorios
+        for (std::size_t i = 0; i < n; i++)
+        {
+            //Creamos un puntero a los vecinos del nodo
+            neighbors_ref_t vecinos_random = neighbors_vamana_(node_at_vamana(i));
+
+            //Asignamos la conectividad dependiendo del numero de nodos, si es mayor a R lo limitamos, si es menor
+            //pues elegimos la cantidad de nodos maxima que tenemos
+            std::size_t conectividad_max = std::min(R, n-1);
+            
+            //Contador que va a llevar el registro de vecinos insertados
+            std::size_t inserted = 0;
+
+            //Generador random de 0 hasta n-1
+            std::uniform_int_distribution<std::size_t> random_connection(0, n-1);
+
+            //Mientras los nodos que insertemos sean menores a la conectividad_max
+            while(inserted < conectividad_max)
+            {
+                //Generamos un numero aleatorio
+                std::size_t random_generator = random_connection(gen);
+
+                //Si es el mismo nodo pues se salta
+                if (random_generator == i)
+                    continue;
+
+                //Verificamos que no este repetido
+                bool repetido = false;
+
+                for (compressed_slot_t vecino : vecinos_random)
+                {
+                    if (vecino == random_generator)
+                    {
+                        repetido = true;
+                        break;
+                    }
+                }
+
+                //Si no esta repetido se agrega y se aumenta inserted
+                if (!repetido)
+                {
+                    vecinos_random.push_back(static_cast<compressed_slot_t>(random_generator));
+                    inserted++;
+                }
+            }
+        }
+
+        //Preparamos el numero mas grande disponible en distancia para luego elegir el medoid
+        distance_t menor_suma = std::numeric_limits<distance_t>::max();
+
+        //Creamos un contexto para poder usar las estructras
+        context_vamana_t* context_ptr = context_or_null_vamana(config.thread);
+
+        if (!context_ptr)
+            return "No hay un contexto en este thread";
+
+        context_vamana_t& context = *context_ptr;
+
+        //Iniciamos el medoid en el indice 0
+        compressed_slot_t medoid = 0;
+
+         //Comparamos distancias de este medoid contra todos
+        for (std::size_t i = 0; i < n; i++)
+        {
+            distance_t suma = 0;
+
+            for (std::size_t j = 0; j < n; j++)
+            {
+                suma += context.measure(vamana_citerator_at(i), vamana_citerator_at(j), metric);
+            }
+
+            if (suma < menor_suma)
+            {
+                menor_suma = suma;
+                medoid = static_cast<compressed_slot_t>(i);
+            }
+        }
+    
+        //Asignamos el punto de entrada como el medoid seleccionado
+        entry_slot_ = medoid;
+
+        //Volvemos a randomizar un vector para construir sus vecinos
+        std::vector<compressed_slot_t> azar(n);
+
+        //Llenamos el vector con numeros de 0 hasta n
+        std::iota(azar.begin(), azar.end(), 0);
+
+        //Los sorteamos
+        std::shuffle(azar.begin(), azar.end(), gen);
+
+        dummy_predicate_t predicate{};
+        dummy_prefetch_t prefetch{};
+
+        if (!context.next_candidates.reserve(config.L_updt) || !context.top_candidates.reserve(config.L_updt))
+            return "Error al reservar espacio en las estructuras";
+
+        //Refinamos el grafo usando greedysearch, robustprune y reverselink
+        for (compressed_slot_t node : azar)
+        {
+            bool ok = greedy_search_vamana_(
+                vamana_citerator_at(node), metric, predicate, prefetch, entry_slot_, config.L_updt, context);
+
+            if (!ok)
+                return "Error en la busqueda de vecinos";
+
+            ok = robust_prune_vamana_(vamana_citerator_at(node), node, metric, prefetch, 1.0, context);
+            if (!ok)
+                return "Error en la poda";
+
+            ok = form_reverse_links_vamana(metric, node, prefetch, 1.0, context);
+
+            if (!ok)
+                return "Error en los enlaces inversos";
+        }
+
+        //Segunda pasada con alpha = 1.2
+        for (compressed_slot_t node : azar)
+        {
+            bool ok = greedy_search_vamana_(
+                vamana_citerator_at(node), metric, predicate, prefetch, entry_slot_, config.L_updt, context);
+
+            if (!ok)
+                return "Error en la busqueda de vecinos";
+
+            ok = robust_prune_vamana_(vamana_citerator_at(node), node, metric, prefetch, config.alpha, context);
+            if (!ok)
+                return "Error en la poda";
+
+            ok = form_reverse_links_vamana(metric, node, prefetch, config.alpha, context);
+
+            if (!ok)
+                return "Error en los enlaces inversos";
+        }
+
+        return {};
+    }
+
+    //
+    bool comprobar_conexiones_vamana() const
+    {
+        std::size_t n = size();
+
+        if (n == 0)
+            return false;
+
+        for (std::size_t i = 0; i < n; i++)
+        {
+            node_vamana_t nodo = node_at_vamana(i);
+            neighbors_ref_t vecinos = neighbors_vamana_(nodo);
+
+            if (vecinos.size() == 0 ||
+                vecinos.size() > config_vamana.R)
+                return false;
+
+            std::vector<bool> visitados(n, false);
+
+            for (compressed_slot_t vecino : vecinos)
+            {
+                if (vecino >= n)
+                    return false;
+
+                if (vecino == i)
+                    return false;
+
+                if (visitados[vecino])
+                    return false;
+
+                visitados[vecino] = true;
+            }
+        }
+
+        return true;
+    }
+    //
 
 
 
@@ -3852,6 +4048,211 @@ class index_gt {
             return initialized_count;
         }
     };
+
+
+
+
+
+
+
+
+
+    class vamana_search_result_t
+    {
+        node_vamana_t const* nodes_{};
+        top_candidates_t const* top_{};
+
+        friend class index_gt;
+        inline vamana_search_result_t(index_gt const& index, top_candidates_t const* top) noexcept
+            : nodes_(index.nodes_vamana), top_(top) {}
+
+      public:
+        /**  @brief  Number of search results found. */
+        std::size_t count{};
+        /**  @brief  Number of graph nodes traversed. */
+        std::size_t visited_members{};
+        /**  @brief  Number of times the distances were computed. */
+        std::size_t computed_distances{};
+        error_t error{};
+
+        inline vamana_search_result_t() noexcept {}
+        inline vamana_search_result_t(vamana_search_result_t&&) = default;
+        inline vamana_search_result_t& operator=(vamana_search_result_t&&) = default;
+
+        explicit operator bool() const noexcept { return !error; }
+        vamana_search_result_t failed(error_t message) noexcept {
+            error = std::move(message);
+            return std::move(*this);
+        }
+
+        inline operator std::size_t() const noexcept { return count; }
+        inline std::size_t size() const noexcept { return count; }
+        inline bool empty() const noexcept { return !count; }
+        inline match_t operator[](std::size_t i) const noexcept { return at(i); }
+        inline match_t front() const noexcept { return at(0); }
+        inline match_t back() const noexcept {
+            usearch_assert_m(count > 0, "Can't call back() on an empty result set");
+            return at(count - 1);
+        }
+        inline bool contains(vector_key_t key) const noexcept {
+            for (std::size_t i = 0; i != count; ++i)
+                if (at(i).member.key == key)
+                    return true;
+            return false;
+        }
+        inline match_t at(std::size_t i) const noexcept {
+            candidate_t const* top_ordered = top_->data();
+            candidate_t candidate = top_ordered[i];
+            node_vamana_t node = nodes_[candidate.slot];
+            return {member_cref_t{node.ckey(), candidate.slot}, candidate.distance};
+        }
+
+        /**
+         *  @brief  Extracts the search results into a user-provided buffer, that unlike `dump_to`,
+         *          may already contain some data, so the new and old results are merged together.
+         *  @return The number of results stored in the buffer.
+         *  @param[in] keys The buffer to store the keys of the search results.
+         *  @param[in] distances The buffer to store the distances to the search results.
+         *  @param[in] old_count The number of results already stored in the buffers.
+         *  @param[in] max_count The maximum number of results that can be stored in the buffers.
+         */
+        inline std::size_t merge_into(                 //
+            vector_key_t* keys, distance_t* distances, //
+            std::size_t old_count, std::size_t max_count) const noexcept {
+
+            std::size_t merged_count = old_count;
+            for (std::size_t i = 0; i != count; ++i) {
+                match_t result = operator[](i);
+                distance_t* merged_end = distances + merged_count;
+                std::size_t offset = std::lower_bound(distances, merged_end, result.distance) - distances;
+                if (offset == max_count)
+                    continue;
+
+                std::size_t count_worse = merged_count - offset - (max_count == merged_count);
+                std::memmove(keys + offset + 1, keys + offset, count_worse * sizeof(vector_key_t));
+                std::memmove(distances + offset + 1, distances + offset, count_worse * sizeof(distance_t));
+                keys[offset] = result.member.key;
+                distances[offset] = result.distance;
+                merged_count += merged_count != max_count;
+            }
+            return merged_count;
+        }
+
+        /**
+         *  @brief  Extracts the search results into a user-provided buffer.
+         *  @return The number of results stored in the buffer.
+         *  @param[in] keys The buffer to store the keys of the search results.
+         *  @param[in] distances The buffer to store the distances to the search results.
+         */
+        inline std::size_t dump_to(vector_key_t* keys, distance_t* distances) const noexcept {
+            for (std::size_t i = 0; i != count; ++i) {
+                match_t result = operator[](i);
+                keys[i] = result.member.key;
+                distances[i] = result.distance;
+            }
+            return count;
+        }
+
+        /**
+         *  @brief  Extracts the search results into a user-provided buffer.
+         *  @return The number of results stored in the buffer.
+         *  @param[in] keys The buffer to store the keys of the search results.
+         */
+        inline std::size_t dump_to(vector_key_t* keys) const noexcept {
+            for (std::size_t i = 0; i != count; ++i) {
+                match_t result = operator[](i);
+                keys[i] = result.member.key;
+            }
+            return count;
+        }
+
+        /**
+         *  @brief  Extracts the search results into a user-provided buffer.
+         *  @return The number of results stored in the buffer.
+         *  @param[in] keys The buffer to store the keys of the search results.
+         *  @param[in] distances The buffer to store the distances to the search results.
+         *  @param[in] capacity The maximum number of results that can be stored in the buffers.
+         */
+        inline std::size_t dump_to(vector_key_t* keys, distance_t* distances, std::size_t capacity) const noexcept {
+            std::size_t i = 0;
+            std::size_t initialized_count = (std::min)(count, capacity);
+            for (; i != initialized_count; ++i) {
+                match_t result = operator[](i);
+                keys[i] = result.member.key;
+                distances[i] = result.distance;
+            }
+            for (; i != capacity; ++i) {
+                keys[i] = vector_key_t{};
+                distances[i] = std::numeric_limits<distance_t>::has_signaling_NaN
+                                   ? std::numeric_limits<distance_t>::signaling_NaN()
+                                   : (std::numeric_limits<distance_t>::max)();
+            }
+            return initialized_count;
+        }
+
+        /**
+         *  @brief  Extracts the search results into a user-provided buffer.
+         *  @return The number of results stored in the buffer.
+         *  @param[in] keys The buffer to store the keys of the search results.
+         *  @param[in] capacity The maximum number of results that can be stored in the buffers.
+         */
+        inline std::size_t dump_to(vector_key_t* keys, std::size_t capacity) const noexcept {
+            std::size_t i = 0;
+            std::size_t initialized_count = (std::min)(this->count, capacity);
+            for (; i != initialized_count; ++i) {
+                match_t result = operator[](i);
+                keys[i] = result.member.key;
+            }
+            for (; i != capacity; ++i)
+                keys[i] = vector_key_t{};
+
+            return initialized_count;
+        }
+    };
+
+
+    template <typename value_at, typename metric_at>
+    vamana_search_result_t vamana_search_result(
+        value_at&& query, metric_at&& metric, std::size_t L_search, std::size_t wanted, std::size_t thread)
+    {
+        if (wanted == 0)
+            return {};
+
+        context_vamana_t* context_ptr = context_or_null_vamana(thread);
+
+        if (!context_ptr)
+            return vamana_search_result_t{}.failed("No se logro conseguir el contexto del thread");
+
+        context_vamana_t& context = *context_ptr;
+
+        top_candidates_t& L_top = context.top_candidates;
+        vamana_search_result_t result{*this, &L_top};
+
+        std::size_t distancias_antes = context.computed_distances;
+        std::size_t iteraciones_antes = context.iteration_cycles;
+
+        bool ok = search_vamana(query, metric, L_search, context);
+
+        if (!ok)
+            return result.failed("Error en la busqueda de vamana");
+
+        L_top.sort_ascending();
+        L_top.shrink(wanted);
+
+        result.count = L_top.size();
+        result.computed_distances = context.computed_distances - distancias_antes;
+        result.visited_members = context.iteration_cycles - iteraciones_antes;
+
+        return result;
+    }
+
+
+
+
+
+
+
+
 
     struct cluster_result_t {
         error_t error{};
@@ -5902,176 +6303,6 @@ class index_gt {
 
         result.index = std::move(index);
         return result;
-    }
-
-
-    /// @brief CREAMOS LA FUNCION PARA CONSTRUIR UN INDICE VAMANA, CREANDO LOS NODOS, HACIENDO CONEXIONES ALEATORIAS
-    //Y LUEGO APLICANDO GREEDYSEARCH, ROBUSTPRUNE Y REVERSE_LINKS PARA AFINAR EL GRAFO
-    template <typename entry_at, typename metric_at>
-    error_t vamana_build(entry_at&& points, metric_at& metric, index_update_config_vamana_t config = {})
-    {
-        //Instanciamos el R y guardamos la cantidad de puntos n una variable
-        std::size_t R = config_vamana.R;
-        std::size_t n = points.size();
-
-        //Se configura un espacio reservado para la cantidad de nodos que insertaremos (n) y la cantidad de threads
-        if (!try_vamana_reserve(index_limits_t(n, 1)))
-            return "Error al reservar memoria";
-
-        //Creamos los nodos de vamana asignandoles una key y la cantidad de vecinos que pueden tener
-        for (std::size_t i = 0; i < n; i++)
-        {
-            node_vamana_t node = node_vamana_make_(static_cast<vector_key_t>(i), R);
-
-            if (!node)
-            {
-                clear_vamana();
-                return "Error al crear nodo";
-            }
-
-            //Aumentamos el contador y insertamos el nodo en la estructura que los guarda
-            nodes_vamana[i] = node;
-            nodes_count_++;
-        }
-
-        //Configuracion para generar conexiones aleatorias en los nodos
-        std::mt19937 gen(25);
-
-        //A cada nodo le generaremos sus vecinos aleatorios
-        for (std::size_t i = 0; i < n; i++)
-        {
-            //Creamos un puntero a los vecinos del nodo
-            neighbors_ref_t vecinos_random = neighbors_vamana_(node_at_vamana(i));
-
-            //Asignamos la conectividad dependiendo del numero de nodos, si es mayor a R lo limitamos, si es menor
-            //pues elegimos la cantidad de nodos maxima que tenemos
-            std::size_t conectividad_max = std::min(R, n-1);
-            
-            //Contador que va a llevar el registro de vecinos insertados
-            std::size_t inserted = 0;
-
-            //Generador random de 0 hasta n-1
-            std::uniform_int_distribution<std::size_t> random_connection(0, n-1);
-
-            //Mientras los nodos que insertemos sean menores a la conectividad_max
-            while(inserted < conectividad_max)
-            {
-                //Generamos un numero aleatorio
-                std::size_t random_generator = random_connection(gen);
-
-                //Si es el mismo nodo pues se salta
-                if (random_generator == i)
-                    continue;
-
-                //Verificamos que no este repetido
-                bool repetido = false;
-
-                for (compressed_slot_t vecino : vecinos_random)
-                {
-                    if (vecino == random_generator)
-                    {
-                        repetido = true;
-                        break;
-                    }
-                }
-
-                //Si no esta repetido se agrega y se aumenta inserted
-                if (!repetido)
-                {
-                    vecinos_random.push_back(static_cast<compressed_slot_t>(random_generator));
-                    inserted++;
-                }
-            }
-        }
-
-        //Preparamos el numero mas grande disponible en distancia para luego elegir el medoid
-        distance_t menor_suma = std::numeric_limits<distance_t>::max();
-
-        //Creamos un contexto para poder usar las estructras
-        context_vamana_t* context_ptr = context_or_null_vamana(config.thread);
-
-        if (!context_ptr)
-            return "No hay un contexto en este thread";
-
-        context_vamana_t& context = *context_ptr;
-
-        //Iniciamos el medoid en el indice 0
-        compressed_slot_t medoid = 0;
-
-         //Comparamos distancias de este medoid contra todos
-        for (std::size_t i = 0; i < n; i++)
-        {
-            distance_t suma = 0;
-
-            for (std::size_t j = 0; j < n; j++)
-            {
-                suma += context.measure(vamana_citerator_at(i), vamana_citerator_at(j), metric);
-            }
-
-            if (suma < menor_suma)
-            {
-                menor_suma = suma;
-                medoid = static_cast<compressed_slot_t>(i);
-            }
-        }
-    
-        //Asignamos el punto de entrada como el medoid seleccionado
-        entry_slot_ = medoid;
-
-        //Volvemos a randomizar un vector para construir sus vecinos
-        std::vector<compressed_slot_t> azar(n);
-
-        //Llenamos el vector con numeros de 0 hasta n
-        std::iota(azar.begin(), azar.end(), 0);
-
-        //Los sorteamos
-        std::shuffle(azar.begin(), azar.end(), gen);
-
-        dummy_predicate_t predicate{};
-        dummy_prefetch_t prefetch{};
-
-        if (!context.next_candidates.reserve(config.L_updt) || !context.top_candidates.reserve(config.L_updt))
-            return "Error al reservar espacio en las estructuras";
-
-        //Refinamos el grafo usando greedysearch, robustprune y reverselink
-        for (compressed_slot_t node : azar)
-        {
-            bool ok = greedy_search_vamana_(
-                vamana_citerator_at(node), metric, predicate, prefetch, entry_slot_, config.L_updt, context);
-
-            if (!ok)
-                return "Error en la busqueda de vecinos";
-
-            ok = robust_prune_vamana_(vamana_citerator_at(node), node, metric, prefetch, 1.0, context);
-            if (!ok)
-                return "Error en la poda";
-
-            ok = form_reverse_links_vamana(metric, node, prefetch, 1.0, context);
-
-            if (!ok)
-                return "Error en los enlaces inversos";
-        }
-
-        //Segunda pasada con alpha = 1.2
-        for (compressed_slot_t node : azar)
-        {
-            bool ok = greedy_search_vamana_(
-                vamana_citerator_at(node), metric, predicate, prefetch, entry_slot_, config.L_updt, context);
-
-            if (!ok)
-                return "Error en la busqueda de vecinos";
-
-            ok = robust_prune_vamana_(vamana_citerator_at(node), node, metric, prefetch, config.alpha, context);
-            if (!ok)
-                return "Error en la poda";
-
-            ok = form_reverse_links_vamana(metric, node, prefetch, config.alpha, context);
-
-            if (!ok)
-                return "Error en los enlaces inversos";
-        }
-
-        return {};
     }
 
 

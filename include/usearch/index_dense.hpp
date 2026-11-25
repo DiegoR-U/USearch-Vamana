@@ -433,6 +433,16 @@ class index_dense_gt {
     using member_iterator_t = typename index_t::member_iterator_t;
     using member_citerator_t = typename index_t::member_citerator_t;
 
+
+
+
+
+    /// @brief USAMOS EL VAMAMA MEMBER CITERATOR PARA ADAPTAR EL TIPO DE LAS METRICAS A LAS DE UN NODO DE VAMANA
+    using vamana_member_citerator_t = typename index_t::vamana_member_citerator_t;
+
+
+
+
     /// @brief Punned metric object.
     class metric_proxy_t {
         index_dense_gt const* index_ = nullptr;
@@ -444,14 +454,42 @@ class index_dense_gt {
         inline distance_t operator()(member_cref_t a, member_cref_t b) const noexcept { return f(v(a), v(b)); }
 
         inline distance_t operator()(byte_t const* a, member_citerator_t b) const noexcept { return f(a, v(b)); }
+
+
+
+        /// @brief ADAPTAMOS LA METRICA DE DISTANCIA PARA QUE SEA COMPATIBLE CON NODOS VAMANA
+        inline distance_t operator()(byte_t const* a, vamana_member_citerator_t b) const noexcept { return f(a, v(b)); }
+
+
+
+
         inline distance_t operator()(member_citerator_t a, member_citerator_t b) const noexcept {
             return f(v(a), v(b));
         }
+
+
+
+        /// @brief ADAPTAMOS LA METRICA DE DISTANCIA PARA QUE SEA COMPATIBLE CON NODOS VAMANA
+        inline distance_t operator()(vamana_member_citerator_t a, vamana_member_citerator_t b) const noexcept {
+            return f(v(a), v(b)); }
+
+
+
 
         inline distance_t operator()(byte_t const* a, byte_t const* b) const noexcept { return f(a, b); }
 
         inline byte_t const* v(member_cref_t m) const noexcept { return index_->vectors_lookup_[get_slot(m)]; }
         inline byte_t const* v(member_citerator_t m) const noexcept { return index_->vectors_lookup_[get_slot(m)]; }
+
+
+
+        /// @brief ADAPTAMOS LA ENTRADA AL VECTOR DE PUNTOS PARA QUE SEA COMPATIBLE CON NODOS VAMANA
+        // (O SEA DE UN NODO VAMANA PUEDA HALLAR SU SLOT, YA NO SOLO DE NODOS HNSW)
+        inline byte_t const* v(vamana_member_citerator_t m) const noexcept { return index_->vectors_lookup_[get_slot(m)]; }
+
+
+
+
         inline distance_t f(byte_t const* a, byte_t const* b) const noexcept { return index_->metric_(a, b); }
     };
 
@@ -583,6 +621,69 @@ class index_dense_gt {
         inline search_result_t(typename index_t::search_result_t result, thread_lock_t lock) noexcept
             : index_t::search_result_t(std::move(result)), lock_(std::move(lock)) {}
     };
+
+
+
+
+
+
+
+
+    /// @brief FUNCION QUE CONECTA EL INDEX_DENSE CON EL INDEX PARA LA FUNCION DE BUSQUEDA DE VAMANA
+    struct vamana_search_result_t : public index_t::vamana_search_result_t
+    {
+        //Inicia con el propio index_dense bajo el cual existe (*this) y asi poder usar las funciones de este
+        inline vamana_search_result_t(index_dense_gt const& parent) noexcept
+            : index_t::vamana_search_result_t(), lock_(parent, 0, false) {}
+        
+        //En caso halla un error con la inicializacion se envia un mensaje error_t que imprime justo el error
+        vamana_search_result_t failed(error_t message) noexcept {
+            this->error = std::move(message);
+            return std::move(*this);
+        }
+
+      private:
+        friend class index_dense_gt;
+        thread_lock_t lock_;
+
+        //Obtiene el resultado de la busqueda y el hilo con el cual se hizo la busqueda
+        inline vamana_search_result_t(typename index_t::vamana_search_result_t result, thread_lock_t lock) noexcept
+            : index_t::vamana_search_result_t(std::move(result)), lock_(std::move(lock)) {}
+    };
+
+
+    /// @brief USAMOS EL TIPO DE DATO DE VAMANA PARA RECUPERAR LOS VECINOS EN LAS CONSULTAS
+    using vamana_result_t = typename index_t::vamana_search_result_t;
+    vamana_search_result_t search_vamana(
+        float const* vector, std::size_t L_search, std::size_t wanted, std::size_t thread = any_thread())
+    {
+        //Aplicamos un lock al thread que va a ser la busqueda
+        thread_lock_t lock = thread_lock_(thread);
+
+        if (!lock)
+            return vamana_search_result_t(*this).failed("Error al ponerle lock a un hilo");
+
+        //Pasamos la metrica de index_dense que podra calcular distancias entre puntos
+        metric_proxy_t metric(*this);
+
+        //Reinterpretamos el vector de floats a un vector de bytes para que sea compatible con las distancias
+        byte_t const* vector_data = reinterpret_cast<byte_t const*>(vector);
+
+        //Hacemos la busqueda
+        vamana_result_t result = typed_->vamana_search_result(vector_data, metric, L_search, wanted, lock.thread_id);
+
+        //Retornamos un objeto con el resultado y el hilo usado
+        return vamana_search_result_t{std::move(result), std::move(lock)};
+    }
+
+
+
+
+
+
+
+
+
 
     index_dense_gt() = default;
     index_dense_gt(index_dense_gt&& other)
@@ -1103,6 +1204,58 @@ class index_dense_gt {
 
 
 
+    /// @brief ADAPTAMOS LA FUNCION DE RESERVA PARA ESTRUCTURAS EN GENERAL PARA QUE SEA COMPATIBLE CON VAMANA
+    bool try_vamana_reserve(index_limits_t limits) {
+
+        // Reserving is monotonic: reducing thread limits must not shrink member-addressed storage.
+        limits.members = (std::max)(limits.members, typed_->capacity());
+        limits.members = (std::max)(limits.members, vectors_lookup_.size());
+        // Match the core's retained contexts so cast buffers and available thread IDs stay consistent.
+        limits.threads_add = (std::max)(limits.threads_add, typed_->limits().threads_add);
+        limits.threads_search = (std::max)(limits.threads_search, typed_->limits().threads_search);
+
+        // The slot lookup system will generally prefer power-of-two sizes.
+        if (config_.enable_key_lookups) {
+            unique_lock_t lock(slot_lookup_mutex_);
+            if (!slot_lookup_.try_reserve(limits.members))
+                return false;
+        }
+
+        // Hash-table load-factor slack does not need corresponding vector or graph slots.
+        if (limits.members != vectors_lookup_.size()) {
+            vectors_lookup_t new_vectors_lookup(limits.members);
+            if (!new_vectors_lookup)
+                return false;
+            if (vectors_lookup_.size() > 0)
+                std::memcpy(new_vectors_lookup.data(), vectors_lookup_.data(),
+                            vectors_lookup_.size() * sizeof(byte_t*));
+            vectors_lookup_ = std::move(new_vectors_lookup);
+        }
+
+        // During reserve, no insertions may be happening, so we can safely overwrite the whole collection.
+        std::unique_lock<std::mutex> available_threads_lock(available_threads_mutex_);
+        available_threads_.clear();
+        if (!available_threads_.reserve(limits.threads()))
+            return false;
+        for (std::size_t i = 0; i < limits.threads(); i++)
+            available_threads_.push(i);
+
+        // Allocate a buffer for the casted vectors.
+        checked_size_result_t cast_buffer_bytes = checked_mul(limits.threads(), metric_.bytes_per_vector());
+        if (!cast_buffer_bytes)
+            return false;
+        cast_buffer_t cast_buffer(cast_buffer_bytes.value);
+        if (!cast_buffer)
+            return false;
+        cast_buffer_ = std::move(cast_buffer);
+
+        return typed_->try_vamana_reserve(limits);
+    }
+
+
+    /// @brief PREPARAMOS LOS DATOS PARA APLICAR EL KMEANS EN INDEX.HPP (O SEA PARA CUANDO VAYA A HACER
+    //VECTOR_NOMBRE[I][A] COMO EL VECTOR LOOKUP ES DE BYTES NO SE PUEDE HACER ESA OPERACION PERO CON
+    //LA ESTRUCTURA QUE AGREGAMOS DE FILA_VECTOR YA SE PODRIA)
     error_t kmeans(std::size_t k, std::size_t iteraciones)
     {
         if (!typed_)
@@ -1150,7 +1303,100 @@ class index_dense_gt {
 
 
 
+    ///
 
+    template <typename vector_at>
+    bool comprobar_carga_vamana(
+        vector_at const& vectores) const
+    {
+        if (vectors_lookup_.size() < vectores.size())
+            return false;
+
+        for (std::size_t i = 0; i < vectores.size(); i++)
+        {
+            if (!vectors_lookup_[i])
+                return false;
+
+            if (std::memcmp(
+                    vectors_lookup_[i],
+                    vectores[i].data(),
+                    metric_.bytes_per_vector()) != 0)
+                return false;
+        }
+
+        return true;
+    }
+
+    bool comprobar_conexiones_vamana() const
+    {
+        return typed_ &&
+            typed_->comprobar_conexiones_vamana();
+    }
+
+    distance_t distancia_prueba_vamana(
+    compressed_slot_t a,
+    compressed_slot_t b) const
+    {
+        metric_proxy_t metric{*this};
+
+        return metric(
+            typed_->vamana_citerator_at(a),
+            typed_->vamana_citerator_at(b)
+        );
+    }
+
+    ///
+
+
+
+    template <typename vector_at>
+    error_t vamana_build(vector_at&& vectores)
+    {
+        if (!typed_)
+            return "Indice no inicializado";
+
+        if (typed_->size() != 0)
+            return "El indice ya existe";
+
+        std::size_t n = vectores.size();
+
+        for (std::size_t i = 0; i < n; i++)
+        {
+            if (vectores[i].size() != dimensions())
+                return "Los vectores tienen dimensiones incorrectas";
+        }
+
+        if (!try_vamana_reserve(index_limits_t(n, 1)))
+            return "No se pudo reservar memoria para los vectores";
+
+        for (std::size_t i = 0; i < n; i++)
+        {
+            byte_t* memoria = vectors_tape_allocator_.allocate(metric_.bytes_per_vector());
+
+            if (!memoria)
+                return "Error al reservar memoria";
+
+            std::memcpy(memoria, vectores[i].data(), metric_.bytes_per_vector());
+
+            vectors_lookup_[i] = memoria;
+
+            if (config_.enable_key_lookups)
+            {
+                unique_lock_t lock(slot_lookup_mutex_);
+
+                vector_key_t key = static_cast<compressed_slot_t>(i);
+
+                bool registrado = slot_lookup_.try_emplace(key_and_slot_t{key, static_cast<compressed_slot_t>(i)});
+
+                if (!registrado)
+                    return "Error al procesar clave y slot";
+            }
+        }
+        
+        metric_proxy_t metric{*this};
+
+        return typed_->vamana_build(vectores, metric);
+    }
 
 
 
