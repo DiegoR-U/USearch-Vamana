@@ -3624,12 +3624,12 @@ class index_gt {
 
     /// @brief CREAMOS LA FUNCION PARA CONSTRUIR UN INDICE VAMANA, CREANDO LOS NODOS, HACIENDO CONEXIONES ALEATORIAS
     //Y LUEGO APLICANDO GREEDYSEARCH, ROBUSTPRUNE Y REVERSE_LINKS PARA AFINAR EL GRAFO
-    template <typename entry_at, typename metric_at>
-    error_t vamana_build(entry_at&& points, metric_at& metric, index_update_config_vamana_t config = {})
+    template <typename metric_at>
+    error_t vamana_build(
+        std::size_t n, metric_at& metric, byte_t const* bytes_centroide, index_update_config_vamana_t config = {})
     {
         //Instanciamos el R y guardamos la cantidad de puntos n una variable
         std::size_t R = config_vamana.R;
-        std::size_t n = points.size();
 
         //Se configura un espacio reservado para la cantidad de nodos que insertaremos (n) y la cantidad de threads
         if (!try_vamana_reserve(index_limits_t(n, 1)))
@@ -3701,9 +3701,6 @@ class index_gt {
             }
         }
 
-        //Preparamos el numero mas grande disponible en distancia para luego elegir el medoid
-        distance_t menor_suma = std::numeric_limits<distance_t>::max();
-
         //Creamos un contexto para poder usar las estructras
         context_vamana_t* context_ptr = context_or_null_vamana(config.thread);
 
@@ -3715,19 +3712,17 @@ class index_gt {
         //Iniciamos el medoid en el indice 0
         compressed_slot_t medoid = 0;
 
-         //Comparamos distancias de este medoid contra todos
+        //Preparamos el numero mas grande disponible en distancia para luego elegir el medoid
+        distance_t menor_dist = std::numeric_limits<distance_t>::max();
+
+        //Comparamos distancias de este medoid contra todos
         for (std::size_t i = 0; i < n; i++)
         {
-            distance_t suma = 0;
+            distance_t distancia = context.measure(bytes_centroide, vamana_citerator_at(i), metric);
 
-            for (std::size_t j = 0; j < n; j++)
+            if (distancia < menor_dist)
             {
-                suma += context.measure(vamana_citerator_at(i), vamana_citerator_at(j), metric);
-            }
-
-            if (suma < menor_suma)
-            {
-                menor_suma = suma;
+                menor_dist = distancia;
                 medoid = static_cast<compressed_slot_t>(i);
             }
         }
@@ -4240,6 +4235,54 @@ class index_gt {
         L_top.shrink(wanted);
 
         result.count = L_top.size();
+        result.computed_distances = context.computed_distances - distancias_antes;
+        result.visited_members = context.iteration_cycles - iteraciones_antes;
+
+        return result;
+    }
+
+
+    /// @brief IMPLEMENTAMOS LA FUNCION PARA ACCEDER A LA BUSQUEDA POR ABS
+    template<typename value_at, typename metric_at, typename callback_at = dummy_callback_t,
+        typename prefetch_at = dummy_prefetch_t>
+    vamana_search_result_t abs_result(value_at&& query, metric_at&& metric, std::size_t wanted,
+        double gamma, std::size_t thread)
+    {
+        //Si buscamos 0 vecinos devolvemos el objeto predeterminado
+        if (wanted == 0)
+            return {};
+
+        //Agarramos el contexto del thread actual
+        context_vamana_t* context_ptr = context_or_null_vamana(thread);
+
+        if (!context_ptr)
+            return vamana_search_result_t{}.failed("No se logro conseguir el contexto del thread");
+
+        //Referenciamos al puntero para acceder mas facilmente a las estructuras
+        context_vamana_t& context = *context_ptr;
+
+        //El resultado debe estar ligado a un index_gt con su propia lista de mejores vecinos
+        top_candidates_t& best_neighbors = context.top_candidates;
+        vamana_search_result_t result{*this, &best_neighbors};
+
+        //Calculamos el costo de esta operacion, para ello guardamos los calculos ya hechos en otras variables
+        std::size_t distancias_antes = context.computed_distances;
+        std::size_t iteraciones_antes = context.iteration_cycles;
+
+        //Elegimos el mejor punto de entrada respecto a la query
+        compressed_slot_t start = select_best_entry(query, metric, context);
+
+        //Ejecutamos el algoritmo de busqueda ABS que es privado
+        bool ok = adaptive_beam_search(query, metric, start, wanted, gamma, context);
+
+        if (!ok)
+            return result.failed("Error en la busqueda de Adaptative Beam Search");
+
+        //Ordenamos la estructura que guarda los mejores candidatos de forma ascendente
+        best_neighbors.sort_ascending();
+
+        //Guardamos el resultado de candidatos, la cantidad de distancias calculadas y los nodos visitados
+        result.count = best_neighbors.size();
         result.computed_distances = context.computed_distances - distancias_antes;
         result.visited_members = context.iteration_cycles - iteraciones_antes;
 
@@ -6111,7 +6154,7 @@ class index_gt {
 
         std::size_t L_search = expansion;
 
-        //Si quieren buscar los 0 vecinos mas cercanos pues se termina en false
+        //Si no se pueden expandir los candidatos
         if (!L_search)
             return false;
 
@@ -6145,8 +6188,6 @@ class index_gt {
         {
             candidate_t candidate = L_next.top();
             L_next.pop();
-
-            
 
             bool considered = false;
 
@@ -6187,6 +6228,72 @@ class index_gt {
                         return false;
                     L_top.insert({successor_dist, successor_slot}, L_search);
                     radius = L_top.top().distance;
+                }
+            }
+        }
+
+        return true;
+    }
+
+
+    /// @brief CREAMOS LA FUNCION DE BUSQUEDA POR ABS, QUE ES MAS TOLERANTE QUE EL GREEDYSEARCH CONVENCIONAL
+    //AGREGANDO EL PARAMETRO DE GAMMA
+    template <typename value_at, typename metric_at>
+    bool adaptive_beam_search(
+        value_at&& query, metric_at&& metric, compressed_slot_t start_slot, std::size_t k, double gamma,
+        context_vamana_t& context)
+    {
+        //Instanciamos las estructuras a emplear
+        visits_hash_set_t& visited = context.visits;
+        top_candidates_t& best_neighbors = context.top_candidates;
+        next_candidates_t& candidates = context.next_candidates;
+
+        //Limpiamos las estructuras por si tienen residuos anteriores
+        visited.clear();
+        best_neighbors.clear();
+        candidates.clear();
+
+        double factor = (1 + gamma) * (1 + gamma);
+
+        //Reservamos en el peor caso donde el nodo tenga la máxima cantidad de vecinos, y un espacio adicional
+        if (!visited.reserve(config_vamana.R + 1u) || !best_neighbors.reserve(k) || !candidates.reserve(k))
+            return false;
+
+        //Sacamos la distancia del nodo de inicio para meterlo en las estructuras
+        distance_t distance = context.measure(query, vamana_citerator_at(start_slot), metric);
+
+        best_neighbors.insert_reserved({distance, start_slot});
+        candidates.insert_reserved({-distance, start_slot});
+        visited.set(start_slot);
+
+        while (!candidates.empty())
+        {
+            candidate_t candidate = candidates.top();
+            candidates.pop();
+
+            distance_t distance_cndt = -candidate.distance; 
+
+            if (best_neighbors.size() == k && factor * best_neighbors.top().distance <= distance_cndt)
+                break;
+
+            context.iteration_cycles++;
+            neighbors_ref_t candidate_neighbors = neighbors_vamana_(node_at_vamana(candidate.slot));
+
+            if (!visited.reserve(visited.size() + candidate_neighbors.size()))
+                return false;
+
+            for (compressed_slot_t successor_slot : candidate_neighbors)
+            {
+                if (visited.set(successor_slot))
+                    continue;
+
+                distance = context.measure(query, vamana_citerator_at(successor_slot), metric);
+
+                if (best_neighbors.size() < k || distance < factor * best_neighbors.top().distance)
+                {
+                    if (!candidates.insert({-distance, successor_slot}))
+                        return false;
+                    best_neighbors.insert({distance, successor_slot}, k);
                 }
             }
         }
@@ -6334,7 +6441,7 @@ class index_gt {
         std::uniform_int_distribution<std::size_t> random_connection(0, n-1);
 
         //Hasta que no hallamos asignado los k centroides aleatorios pues no avanzamos
-        while(centroides_nodos.size() < k)
+        while (centroides_nodos.size() < k)
         {
             std::size_t random_generator = random_connection(gen);
 

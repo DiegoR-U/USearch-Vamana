@@ -654,8 +654,10 @@ class index_dense_gt {
 
     /// @brief USAMOS EL TIPO DE DATO DE VAMANA PARA RECUPERAR LOS VECINOS EN LAS CONSULTAS
     using vamana_result_t = typename index_t::vamana_search_result_t;
-    vamana_search_result_t search_vamana(
-        float const* vector, std::size_t L_search, std::size_t wanted, std::size_t thread = any_thread())
+
+    template <typename scalar_at>
+    vamana_search_result_t search_vamana_(
+        scalar_at const* vector, std::size_t L_search, std::size_t wanted, std::size_t thread, cast_punned_t const& cast)
     {
         //Aplicamos un lock al thread que va a ser la busqueda
         thread_lock_t lock = thread_lock_(thread);
@@ -668,6 +670,12 @@ class index_dense_gt {
 
         //Reinterpretamos el vector de floats a un vector de bytes para que sea compatible con las distancias
         byte_t const* vector_data = reinterpret_cast<byte_t const*>(vector);
+        {
+            byte_t* casted_data = cast_buffer_.data() + metric_.bytes_per_vector() * lock.thread_id;
+            bool casted = cast(vector_data, dimensions(), casted_data);
+            if (casted)
+                vector_data = casted_data;
+        }
 
         //Hacemos la busqueda
         vamana_result_t result = typed_->vamana_search_result(vector_data, metric, L_search, wanted, lock.thread_id);
@@ -677,6 +685,36 @@ class index_dense_gt {
     }
 
 
+    /// @brief CONECTAMOS EL VECTOR A CONSULTAR PARA LA FUNCION DE ADAPTIVE BEAM SEARCH, ADEMAS DE ADAPTAR
+    //THREAD USADO Y CASTEAR LOS TIPOS DE DATOS
+    template <typename scalar_at>
+    vamana_search_result_t adaptive_beam_search_(
+        scalar_at const* vector, std::size_t wanted, double gamma, std::size_t thread, cast_punned_t const& cast)
+    {
+        //Aplicamos un lock al thread que va a ser la busqueda
+        thread_lock_t lock = thread_lock_(thread);
+
+        if (!lock)
+            return vamana_search_result_t(*this).failed("Error al ponerle lock a un hilo");
+
+        //Reinterpretamos el vector de floats a un vector de bytes para que sea compatible con las distancias
+        metric_proxy_t metric(*this);
+
+        //Reinterpretamos el vector de floats a un vector de bytes para que sea compatible con las distancias
+        byte_t const* vector_data = reinterpret_cast<byte_t const*>(vector);
+        {
+            byte_t* casted_data = cast_buffer_.data() + metric_.bytes_per_vector() * lock.thread_id;
+            bool casted = cast(vector_data, dimensions(), casted_data);
+            if (casted)
+                vector_data = casted_data;
+        }
+
+        //Hacemos la busqueda
+        vamana_result_t result = typed_->abs_result(vector_data, metric, wanted, gamma, lock.thread_id);
+        
+        //Retornamos un objeto con el resultado y el hilo usado
+        return vamana_search_result_t(std::move(result), std::move(lock));
+    }
 
 
 
@@ -982,6 +1020,21 @@ class index_dense_gt {
     add_result_t add(vector_key_t key, u8_t const* vector, std::size_t thread = any_thread(), bool copy_vector = true) { return add_(key, vector, thread, copy_vector, casts_.from.u8); }
     add_result_t add(vector_key_t key, b1x8_t const* vector, std::size_t thread = any_thread(), bool copy_vector = true) { return add_(key, vector, thread, copy_vector, casts_.from.b1x8); }
 
+
+
+
+    //
+    error_t vamana_build(std::vector<std::vector<f64_t>> const& vectores) { return vamana_build_(vectores, casts_.from.f64); }
+    error_t vamana_build(std::vector<std::vector<f32_t>> const& vectores) { return vamana_build_(vectores, casts_.from.f32); }
+
+    //
+    add_result_t add_vamana(vector_key_t key, f64_t const* vector, std::size_t thread = any_thread(), bool copy_vector = true) { return add_vamana_(key, vector, thread, copy_vector, casts_.from.f64); }
+    add_result_t add_vamana(vector_key_t key, f32_t const* vector, std::size_t thread = any_thread(), bool copy_vector = true) { return add_vamana_(key, vector, thread, copy_vector, casts_.from.f32); }
+
+
+
+
+
     search_result_t search(f64_t const* vector, std::size_t wanted, std::size_t thread = any_thread(), bool exact = false) const { return search_(vector, wanted, dummy_predicate_t {}, thread, exact, casts_.from.f64); }
     search_result_t search(f32_t const* vector, std::size_t wanted, std::size_t thread = any_thread(), bool exact = false) const { return search_(vector, wanted, dummy_predicate_t {}, thread, exact, casts_.from.f32); }
     search_result_t search(bf16_t const* vector, std::size_t wanted, std::size_t thread = any_thread(), bool exact = false) const { return search_(vector, wanted, dummy_predicate_t {}, thread, exact, casts_.from.bf16); }
@@ -993,6 +1046,21 @@ class index_dense_gt {
     search_result_t search(i8_t const* vector, std::size_t wanted, std::size_t thread = any_thread(), bool exact = false) const { return search_(vector, wanted, dummy_predicate_t {}, thread, exact, casts_.from.i8); }
     search_result_t search(u8_t const* vector, std::size_t wanted, std::size_t thread = any_thread(), bool exact = false) const { return search_(vector, wanted, dummy_predicate_t {}, thread, exact, casts_.from.u8); }
     search_result_t search(b1x8_t const* vector, std::size_t wanted, std::size_t thread = any_thread(), bool exact = false) const { return search_(vector, wanted, dummy_predicate_t {}, thread, exact, casts_.from.b1x8); }
+
+
+
+
+    //Llamada a la funcion de search_vamana con tipos de datos diferentes que al final se normalizan en float
+    vamana_search_result_t search_vamana(f64_t const* vector, std::size_t L_search, std::size_t wanted, std::size_t thread = any_thread()) { return search_vamana_(vector, L_search, wanted, thread, casts_.from.f64); }
+    vamana_search_result_t search_vamana(f32_t const* vector, std::size_t L_search, std::size_t wanted, std::size_t thread = any_thread()) { return search_vamana_(vector, L_search, wanted, thread, casts_.from.f32); }
+
+
+    //Llamada a la funcion de abs con tipos de datos diferentes que al final se normalizan en float
+    vamana_search_result_t adaptive_beam_search(f64_t const* vector, std::size_t wanted, double gamma, std::size_t thread = any_thread()) { return adaptive_beam_search_(vector, wanted, gamma, thread, casts_.from.f64); }
+    vamana_search_result_t adaptive_beam_search(f32_t const* vector, std::size_t wanted, double gamma, std::size_t thread = any_thread()) { return adaptive_beam_search_(vector, wanted, gamma, thread, casts_.from.f32); }
+
+
+
 
     template <typename predicate_at> search_result_t filtered_search(f64_t const* vector, std::size_t wanted, predicate_at&& predicate, std::size_t thread = any_thread(), bool exact = false) const { return search_(vector, wanted, std::forward<predicate_at>(predicate), thread, exact, casts_.from.f64); }
     template <typename predicate_at> search_result_t filtered_search(f32_t const* vector, std::size_t wanted, predicate_at&& predicate, std::size_t thread = any_thread(), bool exact = false) const { return search_(vector, wanted, std::forward<predicate_at>(predicate), thread, exact, casts_.from.f32); }
@@ -1350,7 +1418,7 @@ class index_dense_gt {
 
 
     template <typename vector_at>
-    error_t vamana_build(vector_at&& vectores)
+    error_t vamana_build_(vector_at&& vectores, cast_punned_t const& cast)
     {
         if (!typed_)
             return "Indice no inicializado";
@@ -1359,15 +1427,18 @@ class index_dense_gt {
             return "El indice ya existe";
 
         std::size_t n = vectores.size();
+        std::size_t dimensiones = dimensions();
 
         for (std::size_t i = 0; i < n; i++)
         {
-            if (vectores[i].size() != dimensions())
+            if (vectores[i].size() != dimensiones)
                 return "Los vectores tienen dimensiones incorrectas";
         }
 
         if (!try_vamana_reserve(index_limits_t(n, 1)))
             return "No se pudo reservar memoria para los vectores";
+
+        std::vector<byte_t> casted_data(metric_.bytes_per_vector());
 
         for (std::size_t i = 0; i < n; i++)
         {
@@ -1376,7 +1447,14 @@ class index_dense_gt {
             if (!memoria)
                 return "Error al reservar memoria";
 
-            std::memcpy(memoria, vectores[i].data(), metric_.bytes_per_vector());
+            byte_t const* vector_data = reinterpret_cast<byte_t const*>(vectores[i].data());
+            {
+                bool casted = cast(vector_data, dimensiones, casted_data.data());
+                if (casted)
+                    vector_data = casted_data.data();
+            }
+
+            std::memcpy(memoria, vector_data, metric_.bytes_per_vector());
 
             vectors_lookup_[i] = memoria;
 
@@ -1392,10 +1470,34 @@ class index_dense_gt {
                     return "Error al procesar clave y slot";
             }
         }
+
+        //Calcular el centroide del grupo de datos
+        std::vector<double> suma(dimensiones, 0);
+
+        for (std::size_t i = 0; i < n; i++)
+        {
+            for (std::size_t j = 0; j < dimensiones; j++)
+            {
+                f32_t valor;
+
+                std::memcpy(&valor, vectors_lookup_[i] + (j * sizeof(f32_t)), sizeof(f32_t));
+
+                suma[j] += valor;
+            }
+        }
+
+        std::vector<f32_t> centroide(dimensiones);
+
+        for (std::size_t i = 0; i < dimensiones; i++)
+        {
+            centroide[i] = static_cast<f32_t>(suma[i]/n);
+        }
+
+        byte_t const* bytes_centroide = reinterpret_cast<byte_t const*>(centroide.data());
         
         metric_proxy_t metric{*this};
 
-        return typed_->vamana_build(vectores, metric);
+        return typed_->vamana_build(n, metric, bytes_centroide);
     }
 
 
@@ -2544,6 +2646,74 @@ class index_dense_gt {
             return result.failed("Failed to map the key to its slot");
         return result;
     }
+
+
+
+
+
+
+
+
+
+    template <typename scalar_at>
+    add_result_t add_vamana_(                             //
+        vector_key_t key, scalar_at const* vector, //
+        std::size_t thread, bool copy_vector, cast_punned_t const& cast)
+    {
+        if (!multi() && config().enable_key_lookups && contains(key))
+            return add_result_t{}.failed("Duplicate keys not allowed in high-level wrappers");
+
+        // Cast the vector, if needed for compatibility with `metric_`
+        thread_lock_t lock = thread_lock_(thread);
+        if (!lock)
+            return add_result_t{}.failed("Reserve capacity ahead of insertions!");
+        byte_t const* vector_data = reinterpret_cast<byte_t const*>(vector);
+        {
+            byte_t* casted_data = cast_buffer_.data() + metric_.bytes_per_vector() * lock.thread_id;
+            bool casted = cast(vector_data, dimensions(), casted_data);
+            if (casted)
+                vector_data = casted_data, copy_vector = true;
+        }
+
+        byte_t* allocated_vector = nullptr;
+        if (copy_vector) {
+            allocated_vector = vectors_tape_allocator_.allocate(metric_.bytes_per_vector());
+            if (!allocated_vector)
+                return add_result_t{}.failed("Out of memory!");
+        }
+        bool key_mapped = true;
+        auto on_success = [&](member_ref_t member) {
+            if (config_.enable_key_lookups) {
+                unique_lock_t slot_lock(slot_lookup_mutex_);
+                key_mapped = slot_lookup_.try_emplace(key_and_slot_t{key, static_cast<compressed_slot_t>(member.slot)});
+            }
+            if (copy_vector) {
+                vectors_lookup_[member.slot] = allocated_vector;
+                std::memcpy(vectors_lookup_[member.slot], vector_data, metric_.bytes_per_vector());
+            } else
+                vectors_lookup_[member.slot] = (byte_t*)vector_data;
+        };
+
+        index_update_config_vamana_t update_config;
+        update_config.thread = lock.thread_id;
+        update_config.L_updt = config_.expansion_add;
+        update_config.alpha = 1.2;
+
+
+        metric_proxy_t metric{*this};
+        add_result_t result = typed_->add_vamana(key, vector_data, metric, update_config, on_success);
+        if (result && !key_mapped)
+            return result.failed("Failed to map the key to its slot");
+        return result;
+    }
+
+
+
+
+
+
+
+
 
     template <typename scalar_at, typename predicate_at>
     search_result_t search_(scalar_at const* vector, std::size_t wanted, predicate_at&& predicate, std::size_t thread,
