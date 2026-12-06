@@ -101,3 +101,12 @@ csharp/packages
 *.out
 *.app
 
+# Datasets
+*.bin
+*.hdf5
+
+# Executables
+*.exe
+
+# Keep dataset directories
+!datasets/**/.gitkeep

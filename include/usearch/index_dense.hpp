@@ -629,6 +629,38 @@ class index_dense_gt {
 
 
 
+
+    /// @brief FUNCION QUE TRAE LOS NODOS A MEMORIA DE ANTEMANO PARA MEJORAR TIEMPOS
+    auto callback_prefetch_vamana()
+    {
+        return [this](auto init, auto end)
+        {
+            while (init != end)
+            {
+                compressed_slot_t slot = get_slot(init);
+            
+                byte_t const* vector = vectors_lookup_[slot];
+
+                if (vector)
+                {
+                    usearch_prefetch_m(vector);
+
+                    std::size_t bytes = metric_.bytes_per_vector();
+
+                    if (bytes >= 128)
+                    {
+                        std::size_t second_prefetch = ((bytes/2)/64) * 64;
+
+                        usearch_prefetch_m(vector + second_prefetch);
+                    }
+                }
+
+                init++;
+            }
+        };
+    }
+
+
     /// @brief FUNCION QUE CONECTA EL INDEX_DENSE CON EL INDEX PARA LA FUNCION DE BUSQUEDA DE VAMANA
     struct vamana_search_result_t : public index_t::vamana_search_result_t
     {
@@ -677,8 +709,11 @@ class index_dense_gt {
                 vector_data = casted_data;
         }
 
+        auto callback_prefetch = callback_prefetch_vamana();
+
         //Hacemos la busqueda
-        vamana_result_t result = typed_->vamana_search_result(vector_data, metric, L_search, wanted, lock.thread_id);
+        vamana_result_t result = typed_->vamana_search_result(
+            vector_data, metric, L_search, wanted, lock.thread_id, callback_prefetch);
 
         //Retornamos un objeto con el resultado y el hilo usado
         return vamana_search_result_t{std::move(result), std::move(lock)};
@@ -709,8 +744,11 @@ class index_dense_gt {
                 vector_data = casted_data;
         }
 
+        auto callback_prefetch = callback_prefetch_vamana();
+
         //Hacemos la busqueda
-        vamana_result_t result = typed_->abs_result(vector_data, metric, wanted, gamma, lock.thread_id);
+        vamana_result_t result = typed_->abs_result(
+            vector_data, metric, wanted, gamma, lock.thread_id, callback_prefetch);
         
         //Retornamos un objeto con el resultado y el hilo usado
         return vamana_search_result_t(std::move(result), std::move(lock));
@@ -828,6 +866,52 @@ class index_dense_gt {
 
         return result;
     }
+
+
+
+
+
+
+
+
+
+    static state_result_t make_vamana(           //
+        metric_t metric = {},             //
+        index_config_vamana_t config = {}, //
+        vector_key_t free_key = default_free_value<vector_key_t>(), index_limits_t limits = {})
+    {
+        if (metric.missing())
+            return state_result_t{}.failed("Metric won't be initialized!");
+        error_t error = config.validate();
+        if (error)
+            return state_result_t{}.failed(std::move(error));
+        index_t* raw = index_allocator_t{}.allocate(1);
+        if (!raw)
+            return state_result_t{}.failed("Failed to allocate memory for the index!");
+
+        state_result_t result;
+        index_dense_gt& index = result.index;
+        index.config_ = index_dense_config_t{};
+        index.free_key_ = free_key;
+        index.casts_ = casts_punned_t::make(metric.scalar_kind());
+        index.metric_ = metric;
+
+        new (raw) index_t(config);
+        index.typed_ = raw;
+
+        if (!index.try_vamana_reserve(limits))
+            return state_result_t{}.failed("Failed to reserve memory for the index!");
+
+        return result;
+    }
+
+
+
+
+
+
+
+
 
     /**
      *  @brief Constructs an instance of ::index_dense_gt from a serialized binary file.
@@ -1023,13 +1107,15 @@ class index_dense_gt {
 
 
 
-    //
+    /// @brief Llamada a la funcion de vamana_build con tipos de datos float de 32 y 64 bits.
     error_t vamana_build(std::vector<std::vector<f64_t>> const& vectores) { return vamana_build_(vectores, casts_.from.f64); }
     error_t vamana_build(std::vector<std::vector<f32_t>> const& vectores) { return vamana_build_(vectores, casts_.from.f32); }
 
-    //
+    /// @brief Llamada a la funcion de add_vamana y su paralelo con tipos de datos float de 32 y 64 bits.
     add_result_t add_vamana(vector_key_t key, f64_t const* vector, std::size_t thread = any_thread(), bool copy_vector = true) { return add_vamana_(key, vector, thread, copy_vector, casts_.from.f64); }
     add_result_t add_vamana(vector_key_t key, f32_t const* vector, std::size_t thread = any_thread(), bool copy_vector = true) { return add_vamana_(key, vector, thread, copy_vector, casts_.from.f32); }
+    error_t add_vamana_paralel(std::vector<std::vector<f64_t>> const& vectores) { return add_vamana_paralel_(vectores, casts_.from.f64); }
+    error_t add_vamana_paralel(std::vector<std::vector<f32_t>> const& vectores) { return add_vamana_paralel_(vectores, casts_.from.f32); }
 
 
 
@@ -1050,12 +1136,12 @@ class index_dense_gt {
 
 
 
-    //Llamada a la funcion de search_vamana con tipos de datos diferentes que al final se normalizan en float
+    /// @brief Llamada a la funcion de search_vamana con tipos de datos diferentes que al final se normalizan en float
     vamana_search_result_t search_vamana(f64_t const* vector, std::size_t L_search, std::size_t wanted, std::size_t thread = any_thread()) { return search_vamana_(vector, L_search, wanted, thread, casts_.from.f64); }
     vamana_search_result_t search_vamana(f32_t const* vector, std::size_t L_search, std::size_t wanted, std::size_t thread = any_thread()) { return search_vamana_(vector, L_search, wanted, thread, casts_.from.f32); }
 
 
-    //Llamada a la funcion de abs con tipos de datos diferentes que al final se normalizan en float
+    /// @brief Llamada a la funcion de abs con tipos de datos diferentes que al final se normalizan en float
     vamana_search_result_t adaptive_beam_search(f64_t const* vector, std::size_t wanted, double gamma, std::size_t thread = any_thread()) { return adaptive_beam_search_(vector, wanted, gamma, thread, casts_.from.f64); }
     vamana_search_result_t adaptive_beam_search(f32_t const* vector, std::size_t wanted, double gamma, std::size_t thread = any_thread()) { return adaptive_beam_search_(vector, wanted, gamma, thread, casts_.from.f32); }
 
@@ -1273,23 +1359,20 @@ class index_dense_gt {
 
 
     /// @brief ADAPTAMOS LA FUNCION DE RESERVA PARA ESTRUCTURAS EN GENERAL PARA QUE SEA COMPATIBLE CON VAMANA
-    bool try_vamana_reserve(index_limits_t limits) {
-
-        // Reserving is monotonic: reducing thread limits must not shrink member-addressed storage.
+    bool try_vamana_reserve(index_limits_t limits)
+    {
+        //Elegimos la mayor cantidad de cada variable
         limits.members = (std::max)(limits.members, typed_->capacity());
         limits.members = (std::max)(limits.members, vectors_lookup_.size());
-        // Match the core's retained contexts so cast buffers and available thread IDs stay consistent.
         limits.threads_add = (std::max)(limits.threads_add, typed_->limits().threads_add);
         limits.threads_search = (std::max)(limits.threads_search, typed_->limits().threads_search);
 
-        // The slot lookup system will generally prefer power-of-two sizes.
         if (config_.enable_key_lookups) {
             unique_lock_t lock(slot_lookup_mutex_);
             if (!slot_lookup_.try_reserve(limits.members))
                 return false;
         }
 
-        // Hash-table load-factor slack does not need corresponding vector or graph slots.
         if (limits.members != vectors_lookup_.size()) {
             vectors_lookup_t new_vectors_lookup(limits.members);
             if (!new_vectors_lookup)
@@ -1300,7 +1383,6 @@ class index_dense_gt {
             vectors_lookup_ = std::move(new_vectors_lookup);
         }
 
-        // During reserve, no insertions may be happening, so we can safely overwrite the whole collection.
         std::unique_lock<std::mutex> available_threads_lock(available_threads_mutex_);
         available_threads_.clear();
         if (!available_threads_.reserve(limits.threads()))
@@ -1331,6 +1413,7 @@ class index_dense_gt {
 
         std::size_t n = typed_->size();
 
+        //Estructuras de ayuda para acceder al dato de los vectores
         struct fila_vector
         {
             byte_t const* ptr_vector;
@@ -1366,57 +1449,15 @@ class index_dense_gt {
 
         V_lookup vectores{vectors_lookup_};
 
-        return typed_->kmeans(vectores, k, metric_.dimensions(), iteraciones);
+        bool angular = false;
+        if (metric_.metric_kind() == metric_kind_t::cos_k)
+            angular = true;
+
+        return typed_->kmeans(vectores, k, metric_.dimensions(), iteraciones, angular);
     }
 
 
-
-    ///
-
-    template <typename vector_at>
-    bool comprobar_carga_vamana(
-        vector_at const& vectores) const
-    {
-        if (vectors_lookup_.size() < vectores.size())
-            return false;
-
-        for (std::size_t i = 0; i < vectores.size(); i++)
-        {
-            if (!vectors_lookup_[i])
-                return false;
-
-            if (std::memcmp(
-                    vectors_lookup_[i],
-                    vectores[i].data(),
-                    metric_.bytes_per_vector()) != 0)
-                return false;
-        }
-
-        return true;
-    }
-
-    bool comprobar_conexiones_vamana() const
-    {
-        return typed_ &&
-            typed_->comprobar_conexiones_vamana();
-    }
-
-    distance_t distancia_prueba_vamana(
-    compressed_slot_t a,
-    compressed_slot_t b) const
-    {
-        metric_proxy_t metric{*this};
-
-        return metric(
-            typed_->vamana_citerator_at(a),
-            typed_->vamana_citerator_at(b)
-        );
-    }
-
-    ///
-
-
-
+    /// @brief FUNCION PARA PREPARAR LOS VECTORES Y CASTEO PARA CONSTRUIR EL GRAFO ADECUADAMENTE
     template <typename vector_at>
     error_t vamana_build_(vector_at&& vectores, cast_punned_t const& cast)
     {
@@ -1435,7 +1476,7 @@ class index_dense_gt {
                 return "Los vectores tienen dimensiones incorrectas";
         }
 
-        if (!try_vamana_reserve(index_limits_t(n, 1)))
+        if (!try_vamana_reserve(index_limits_t(n, 6)))
             return "No se pudo reservar memoria para los vectores";
 
         std::vector<byte_t> casted_data(metric_.bytes_per_vector());
@@ -1497,8 +1538,14 @@ class index_dense_gt {
         
         metric_proxy_t metric{*this};
 
-        return typed_->vamana_build(n, metric, bytes_centroide);
+        auto callback_prefetch = callback_prefetch_vamana();
+
+        return typed_->vamana_build(n, metric, bytes_centroide, callback_prefetch);
     }
+
+
+
+
 
 
 
@@ -1519,7 +1566,13 @@ class index_dense_gt {
         unique_lock_t lookup_lock(slot_lookup_mutex_);
 
         std::unique_lock<std::mutex> free_lock(free_keys_mutex_);
-        typed_->clear();
+
+        //Dependiendo del parametro del index_gt hacemos la limpieza de vamana
+        if (typed_->es_vamana)
+            typed_->clear_vamana();
+        else
+            typed_->clear();
+
         slot_lookup_.clear();
         // Tape pointers are about to be invalidated by the reset below.
         std::fill(vectors_lookup_.begin(), vectors_lookup_.end(), nullptr);
@@ -1540,8 +1593,15 @@ class index_dense_gt {
         std::unique_lock<std::mutex> free_lock(free_keys_mutex_);
         std::unique_lock<std::mutex> available_threads_lock(available_threads_mutex_);
 
+        //Si es_vamana es true reiniciamos el grafo de vamana
         if (typed_)
-            typed_->reset();
+        {
+            if (typed_->es_vamana)
+                typed_->reset_vamana();
+            else
+                typed_->reset();
+        }
+
         slot_lookup_.clear();
         vectors_lookup_.reset();
         free_keys_.clear();
@@ -2655,6 +2715,7 @@ class index_dense_gt {
 
 
 
+    /// @brief FUNCION PARA PREPARAR TODO E INSERTAR DE FORMA INCREMENTAL NODOS EN EL GRAFO
     template <typename scalar_at>
     add_result_t add_vamana_(                             //
         vector_key_t key, scalar_at const* vector, //
@@ -2707,6 +2768,76 @@ class index_dense_gt {
         return result;
     }
 
+
+    /// @brief FUNCION QUE LLAMA A ADD_VAMANA CON LOS NODOS SEPARADOSS PARA HACERLO PARALELO
+    template <typename vector_at>
+    error_t add_vamana_paralel_(vector_at&& vectores, cast_punned_t const& cast)
+    {
+        std::size_t n = vectores.size();
+        std::size_t ocupado = typed_->size();
+
+        if (!try_vamana_reserve(index_limits_t(ocupado + n, 6)))
+            return "No se pudo reservar memoria para los vectores";
+
+        
+        std::thread threads_vamana[5];
+        char const* error[6] = {nullptr};
+        std::size_t division[7] = {0, n/6, n/3, n/2, (2*n) / 3, (5*n) / 6, n};
+
+        auto paralelismo = [&](std::size_t hilo)
+        {
+            try
+            {
+                for (std::size_t i = division[hilo]; i < division[hilo+1]; i++)
+                {
+                    add_result_t paralelismo_thread = add_vamana_(
+                        static_cast<vector_key_t>(ocupado + i), vectores[i].data(), hilo, 1, cast);
+                    
+                    if (!paralelismo_thread)
+                    {
+                        error[hilo] = paralelismo_thread.error.release();
+                        return;
+                    }
+                }
+            }
+            catch (...)
+            {
+                error[hilo] = "Error durante la insercion";
+            }
+        };
+
+
+        try
+        {
+            for (std::size_t i = 0; i < 5; i++)
+                threads_vamana[i] = std::thread(paralelismo, i);
+        }
+        catch (...)
+        {
+            for (std::size_t i = 0; i < 5; i++)
+            {
+                if (threads_vamana[i].joinable())
+                    threads_vamana[i].join();
+            }
+            return "Error en la creación de threads";
+        }
+
+        paralelismo(5);
+        
+        for (std::size_t i = 0; i < 5; i++)
+        {
+            if (threads_vamana[i].joinable())
+                threads_vamana[i].join();
+        }
+
+        for (std::size_t i = 0; i < 6; i++)
+        {
+            if (error[i])
+                return error[i];
+        }
+
+        return {};
+    }
 
 
 
